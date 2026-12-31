@@ -1,0 +1,589 @@
+import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
+import {
+  HK_PUBLIC_HOLIDAYS,
+  OPERATING_SCHEDULES,
+  PixelCollisionHash,
+  SpatialBayIndex,
+  aggregateGroups,
+  buildDemoBays,
+  classifyBay,
+  evaluateOperatingStatus,
+  formatDuration,
+  formatRate,
+  getHktParts,
+  mergeSpaceAndOccupancy,
+  parseCsvLine,
+  parseHktCsvTimestamp,
+  parseOccupancyCsv,
+  parseSpacesCsv,
+} from "../js/engine.js";
+import { handleBaysRequest, resetCacheForTest } from "../netlify/functions/bays.mjs";
+
+let passed = 0;
+let failed = 0;
+
+async function test(name, fn) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  PASS  ${name}`);
+  } catch (err) {
+    failed++;
+    console.error(`  FAIL  ${name}`);
+    console.error(`        ${err.stack || err.message}`);
+  }
+}
+
+function hktEpoch(year, month, day, hour, minute = 0, second = 0) {
+  return Date.UTC(year, month - 1, day, hour - 8, minute, second);
+}
+
+/* ============================================================================
+   PART 1: ACCURACY TESTS
+   ============================================================================ */
+console.log("\n=== 1. ACCURACY TESTS ===");
+
+await test("All 27 official TD OperatingPeriod codes exist and evaluate cleanly", () => {
+  const expectedCodes = [
+    "A", "3A", "B", "3B", "D", "3D", "E", "3E", "F", "3F", "G", "3G",
+    "H", "3H", "J", "4J", "7J", "N", "4N", "P", "4P", "Q", "4Q",
+    "S", "4S", "T", "5T",
+  ];
+  const sampleMs = hktEpoch(2026, 12, 30, 14, 0); // Wed 14:00 HKT
+  for (const code of expectedCodes) {
+    assert.ok(OPERATING_SCHEDULES[code], `Missing schedule code ${code}`);
+    const state = evaluateOperatingStatus(code, sampleMs);
+    assert.ok(["metered", "free_offhours", "no_parking"].includes(state));
+  }
+});
+
+await test("HK General Holidays (2026 & 2027) override weekday operating rules", () => {
+  // Friday 2027-01-01 (New Year's Day — gazetted HK General Holiday)
+  const ny09 = hktEpoch(2027, 1, 1, 9, 0);  // 09:00 HKT
+  const ny14 = hktEpoch(2027, 1, 1, 14, 0); // 14:00 HKT
+  const ny22 = hktEpoch(2027, 1, 1, 22, 0); // 22:00 HKT
+
+  assert.equal(getHktParts(ny09).isHoliday, true);
+  assert.equal(getHktParts(ny09).isSunOrPh, true);
+
+  // A / B are FREE all day on Public Holidays
+  assert.equal(evaluateOperatingStatus("A", ny14), "free_offhours");
+  assert.equal(evaluateOperatingStatus("3B", ny14), "free_offhours");
+
+  // D / Q / S / T follow Sun & PH 10:00-22:00
+  assert.equal(evaluateOperatingStatus("D", ny09), "free_offhours");
+  assert.equal(evaluateOperatingStatus("D", ny14), "metered");
+  assert.equal(evaluateOperatingStatus("D", ny22), "free_offhours");
+  assert.equal(evaluateOperatingStatus("Q", ny09), "free_offhours");
+  assert.equal(evaluateOperatingStatus("Q", ny14), "metered");
+  assert.equal(evaluateOperatingStatus("S", ny14), "metered"); // NOT no_parking on PH!
+  assert.equal(evaluateOperatingStatus("T", ny14), "metered");
+
+  // E / F / G / H / J / N operate daily regardless of PH
+  assert.equal(evaluateOperatingStatus("E", ny09), "metered");
+  assert.equal(evaluateOperatingStatus("J", ny09), "metered");
+  assert.equal(evaluateOperatingStatus("N", ny14), "free_offhours");
+  assert.equal(evaluateOperatingStatus("N", ny22), "metered");
+
+  // Verify 2026 gazetted substitution holiday (2026-04-07 Tue)
+  assert.equal(HK_PUBLIC_HOLIDAYS.has(20260407), true);
+  assert.equal(evaluateOperatingStatus("A", hktEpoch(2026, 4, 7, 12, 0)), "free_offhours");
+});
+
+await test("No-Parking zones (P/4P on Sunday, S/4S on Mon-Fri 08:00-17:00) are distinct from Free Off-Hours", () => {
+  const wed10 = hktEpoch(2026, 12, 30, 10, 0); // Wed 10:00 HKT (normal weekday)
+  const wed17 = hktEpoch(2026, 12, 30, 17, 0); // Wed 17:00 HKT
+  const sun12 = hktEpoch(2026, 12, 20, 12, 0); // Sun 12:00 HKT
+  const sat10 = hktEpoch(2026, 12, 19, 10, 0); // Sat 10:00 HKT
+
+  assert.equal(evaluateOperatingStatus("S", wed10), "no_parking");
+  assert.equal(evaluateOperatingStatus("4S", wed10), "no_parking");
+  assert.equal(evaluateOperatingStatus("S", wed17), "metered");
+  assert.equal(evaluateOperatingStatus("S", sat10), "metered");
+
+  assert.equal(evaluateOperatingStatus("P", sun12), "no_parking");
+  assert.equal(evaluateOperatingStatus("4P", sun12), "no_parking");
+  assert.equal(evaluateOperatingStatus("P", sat10), "metered");
+
+  const clsS = classifyBay({ id: "1A", op: "S", lpp: 120, meterStatus: "N", status: "V", changedTs: wed10 }, wed10);
+  assert.equal(clsS.tier, "nopark");
+  assert.equal(clsS.pillText, "NO PK");
+});
+
+await test("parseHktCsvTimestamp handles AM/PM, 12am/12pm, midnight rollover, ISO, and invalid inputs", () => {
+  // Official TD spec example: 01/20/2021 01:00:00 PM HKT === 2021-01-20T05:00:00Z
+  assert.equal(parseHktCsvTimestamp("01/20/2021 01:00:00 PM"), Date.UTC(2021, 0, 20, 5, 0, 0));
+  // 12:00:00 AM HKT === previous UTC day 16:00:00Z
+  assert.equal(parseHktCsvTimestamp("12/31/2026 12:00:00 AM"), Date.UTC(2026, 11, 30, 16, 0, 0));
+  // 12:00:00 PM HKT === same day 04:00:00Z
+  assert.equal(parseHktCsvTimestamp("12/31/2026 12:00:00 PM"), Date.UTC(2026, 11, 31, 4, 0, 0));
+  // 12:30:15 AM HKT === previous UTC day 16:30:15Z
+  assert.equal(parseHktCsvTimestamp("01/01/2027 12:30:15 AM"), Date.UTC(2026, 11, 31, 16, 30, 15));
+  // ISO fallback
+  assert.equal(parseHktCsvTimestamp("2026-12-30 14:15:30"), Date.UTC(2026, 11, 30, 6, 15, 30));
+
+  // Invalid dates rejected cleanly
+  assert.equal(parseHktCsvTimestamp("02/30/2026 10:00:00 AM"), null);
+  assert.equal(parseHktCsvTimestamp("13/01/2026 10:00:00 AM"), null);
+  assert.equal(parseHktCsvTimestamp("01/01/2026 13:00:00 PM"), null);
+  assert.equal(parseHktCsvTimestamp(""), null);
+  assert.equal(parseHktCsvTimestamp("not-a-date"), null);
+});
+
+await test("classifyBay boundary accuracy across tiers, slider values, unknown sensors & clock skew", () => {
+  const now = hktEpoch(2026, 12, 30, 14, 0); // Wed 14:00 HKT (metered for op D)
+  const baseBay = { id: "2729A", op: "D", lpp: 120, meterStatus: "N", status: "O" };
+
+  // Vacant
+  assert.equal(classifyBay({ ...baseBay, status: "V", changedTs: now - 5 * 60000 }, now).tier, "free");
+
+  // 2h limit with default 20m waitWindow -> Prime is [100m, 140m]
+  assert.equal(classifyBay({ ...baseBay, changedTs: now - 99 * 60000 }, now, { waitWindow: 20 }).tier, "fresh");
+  assert.equal(classifyBay({ ...baseBay, changedTs: now - 100 * 60000 }, now, { waitWindow: 20 }).tier, "prime");
+  assert.equal(classifyBay({ ...baseBay, changedTs: now - 120 * 60000 }, now, { waitWindow: 20 }).tier, "prime");
+  assert.equal(classifyBay({ ...baseBay, changedTs: now - 140 * 60000 }, now, { waitWindow: 20 }).tier, "prime");
+  assert.equal(classifyBay({ ...baseBay, changedTs: now - 141 * 60000 }, now, { waitWindow: 20 }).tier, "topup");
+
+  // Slider changed to 60m -> 60m elapsed becomes prime
+  assert.equal(classifyBay({ ...baseBay, changedTs: now - 60 * 60000 }, now, { waitWindow: 60 }).tier, "prime");
+  // Slider changed to 5m -> 114m is fresh, 115m is prime
+  assert.equal(classifyBay({ ...baseBay, changedTs: now - 114 * 60000 }, now, { waitWindow: 5 }).tier, "fresh");
+  assert.equal(classifyBay({ ...baseBay, changedTs: now - 115 * 60000 }, now, { waitWindow: 5 }).tier, "prime");
+
+  // Previous HKT day formatting
+  const yestCls = classifyBay({ ...baseBay, changedTs: now - 15 * 3600000 }, now, { displayMode: "time" });
+  assert.equal(yestCls.pillText, "Yest.");
+  const yestElap = classifyBay({ ...baseBay, changedTs: now - 15 * 3600000 }, now, { displayMode: "elapsed" });
+  assert.equal(yestElap.pillText, "12h+");
+
+  // Unknown sensor status or missing occupied timestamp must NOT fake "Freshly Parked (0m)"
+  const unk1 = classifyBay({ ...baseBay, status: "U", changedTs: null }, now);
+  assert.equal(unk1.tier, "unknown");
+  assert.equal(unk1.pillText, "?");
+
+  const unk2 = classifyBay({ ...baseBay, status: "O", changedTs: null }, now);
+  assert.equal(unk2.tier, "unknown");
+  assert.equal(unk2.pillText, "OCC");
+
+  // Future timestamp (clock skew +3 min) clamped to 0m, never negative
+  const skew = classifyBay({ ...baseBay, changedTs: now + 180000 }, now, { displayMode: "elapsed" });
+  assert.equal(skew.elapsedMin, 0);
+  assert.equal(skew.pillText, "0m");
+
+  // Out of service
+  const nu = classifyBay({ ...baseBay, meterStatus: "NU", status: "V", changedTs: now }, now);
+  assert.equal(nu.tier, "offhours");
+  assert.equal(nu.pillText, "N/A");
+});
+
+await test("CSV parser handles BOM, preamble, RFC-4180 quotes, test pole (>90000) & bad coords", () => {
+  const spaceCsv = [
+    "\uFEFF2026-12-30",
+    "PoleId,ParkingSpaceId,District,District_tc,SubDistrict,SubDistrict_tc,Street,Street_tc,SectionOfStreet,SectionOfStreet_tc,Latitude,Longitude,VehicleType,LPP,OperatingPeriod,TimeUnit,PaymentUnit",
+    '568,568A,Southern,南區,Pok Fu Lam,薄扶林,"NORTHCOTE CLOSE, WEST",羅富國徑,SASSOON ROAD,沙宣道,22.268127,114.130163,A,120,D,15,4.0',
+    "90001,90001A,Wan Chai,灣仔,Wan Chai,灣仔,TEST ROAD,測試道,TEST,測試,22.27,114.18,A,120,D,15,4.0", // test pole >90000
+    "569,569A,Wan Chai,灣仔,Wan Chai,灣仔,BAD COORD,壞座標,X,X,0.0,0.0,A,120,D,15,4.0", // outside HK
+    "568,568A,Southern,南區,Pok Fu Lam,薄扶林,DUPLICATE,重複,X,X,22.268127,114.130163,A,120,D,15,4.0", // dup ID
+  ].join("\r\n");
+
+  const spaces = parseSpacesCsv(spaceCsv);
+  assert.equal(spaces.length, 1);
+  assert.equal(spaces[0].id, "568A");
+  assert.equal(spaces[0].street, "NORTHCOTE CLOSE, WEST");
+  assert.equal(spaces[0].district, "Southern");
+  assert.equal(formatRate(spaces[0].lpp, spaces[0].pu, spaces[0].tu), "2h max · $4/15m");
+  assert.equal(formatRate(30, 2.5, 15), "30m max · $2.5/15m");
+
+  const occCsv = [
+    "\uFEFFParkingSpaceId,ParkingMeterStatus,OccupancyStatus,OccupancyDateChanged",
+    "568A,N,O,12/30/2026 01:15:00 PM",
+  ].join("\n");
+  const occMap = parseOccupancyCsv(occCsv);
+  assert.equal(occMap.size, 1);
+  assert.equal(occMap.get("568A").status, "O");
+  assert.equal(occMap.get("568A").changedTs, hktEpoch(2026, 12, 30, 13, 15));
+});
+
+await test("SpatialBayIndex matches brute-force scan 100% across 50 random viewports & multi-search", () => {
+  const bays = generateSyntheticHkBays(18000);
+  const index = new SpatialBayIndex(bays);
+
+  // Deterministic PRNG for reproducible tests
+  let seed = 42;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+
+  const vts = ["ALL", "A", "G", "C"];
+  const lpps = ["ALL", "30", "60", "120"];
+
+  for (let t = 0; t < 50; t++) {
+    const lat0 = 22.22 + rand() * 0.25;
+    const lng0 = 114.05 + rand() * 0.22;
+    const span = 0.005 + rand() * 0.04;
+    const minLat = lat0;
+    const maxLat = lat0 + span;
+    const minLng = lng0;
+    const maxLng = lng0 + span;
+    const vt = vts[t % vts.length];
+    const lpp = lpps[t % lpps.length];
+
+    const gridRes = index.queryBBox(minLat, maxLat, minLng, maxLng, vt, lpp);
+    const bruteRes = bays.filter(
+      (b) =>
+        b.lat >= minLat &&
+        b.lat <= maxLat &&
+        b.lng >= minLng &&
+        b.lng <= maxLng &&
+        (vt === "ALL" || b.vt === vt) &&
+        (lpp === "ALL" || String(b.lpp) === lpp)
+    );
+    assert.equal(gridRes.length, bruteRes.length, `Viewport ${t} count mismatch`);
+    const gridSet = new Set(gridRes.map((b) => b.id));
+    for (const b of bruteRes) {
+      assert.ok(gridSet.has(b.id), `Missing bay ${b.id} in grid query`);
+    }
+  }
+
+  // Test search modes on demo bays
+  const demoIndex = new SpatialBayIndex(buildDemoBays(Date.now()));
+  assert.equal(demoIndex.search("568a")?.bay.id, "568A");
+  assert.equal(demoIndex.search("2729")?.bay.pole, "2729");
+  assert.equal(demoIndex.search("黃泥涌道")?.bay.street, "WONG NAI CHUNG ROAD");
+  assert.equal(demoIndex.search("lockhart")?.bay.street, "LOCKHART ROAD");
+  assert.equal(demoIndex.search("NONEXISTENT_99999"), null);
+});
+
+await test("Netlify Function /api/bays filters bbox, caches warm requests, and handles errors", async () => {
+  resetCacheForTest();
+  let fetchCalls = 0;
+  const mockSpaceCsv = [
+    "PoleId,ParkingSpaceId,District,District_tc,SubDistrict,SubDistrict_tc,Street,Street_tc,SectionOfStreet,SectionOfStreet_tc,Latitude,Longitude,VehicleType,LPP,OperatingPeriod,TimeUnit,PaymentUnit",
+    "568,568A,Southern,南區,Pok Fu Lam,薄扶林,NORTHCOTE CLOSE,羅富國徑,SASSOON ROAD,沙宣道,22.268127,114.130163,A,120,D,15,4.0",
+    "2729,2729A,Wan Chai,灣仔,Happy Valley,跑馬地,WONG NAI CHUNG ROAD,黃泥涌道,RACECOURSE,馬場,22.274418,114.183312,A,120,D,15,4.0",
+  ].join("\n");
+  const mockOccCsv = [
+    "ParkingSpaceId,ParkingMeterStatus,OccupancyStatus,OccupancyDateChanged",
+    "568A,N,O,12/30/2026 01:00:00 PM",
+    "2729A,N,V,12/30/2026 01:30:00 PM",
+  ].join("\n");
+
+  const mockFetch = async (url) => {
+    fetchCalls++;
+    const body = url.includes("spaceinfo") ? mockSpaceCsv : mockOccCsv;
+    return new Response(body, { status: 200 });
+  };
+
+  // Query Happy Valley bbox only -> should return 2729A only (not 568A)
+  const req1 = new Request("https://parking-easy.netlify.app/api/bays?minLat=22.27&maxLat=22.28&minLng=114.18&maxLng=114.19");
+  const res1 = await handleBaysRequest(req1, mockFetch);
+  assert.equal(res1.status, 200);
+  assert.ok(res1.headers.get("cache-control").includes("s-maxage=30"));
+  const json1 = await res1.json();
+  assert.equal(json1.totalIndexed, 2);
+  assert.equal(json1.count, 1);
+  assert.equal(json1.bays[0].id, "2729A");
+  assert.equal(json1.bays[0].status, "V");
+  assert.equal(fetchCalls, 2);
+
+  // Second warm request should make ZERO additional upstream fetches
+  const req2 = new Request("https://parking-easy.netlify.app/api/bays?minLat=22.26&maxLat=22.27&minLng=114.12&maxLng=114.14");
+  const res2 = await handleBaysRequest(req2, mockFetch);
+  const json2 = await res2.json();
+  assert.equal(json2.count, 1);
+  assert.equal(json2.bays[0].id, "568A");
+  assert.equal(fetchCalls, 2);
+
+  // Invalid bbox -> 400
+  const badReq = new Request("https://parking-easy.netlify.app/api/bays?minLat=22.5&maxLat=22.1&minLng=114.1&maxLng=114.2");
+  const badRes = await handleBaysRequest(badReq, mockFetch);
+  assert.equal(badRes.status, 400);
+
+  // Upstream failure -> 502 with no-store
+  resetCacheForTest();
+  const errRes = await handleBaysRequest(req1, async () => new Response("err", { status: 503 }));
+  assert.equal(errRes.status, 502);
+  assert.equal(errRes.headers.get("cache-control"), "no-store");
+});
+
+/* ============================================================================
+   PART 2: STABILITY & STRESS TESTS
+   ============================================================================ */
+console.log("\n=== 2. STABILITY & STRESS TESTS ===");
+
+await test("Corrupted/fuzz CSV handling never crashes unhandled", () => {
+  assert.throws(() => parseSpacesCsv("garbage,no,header"), /header missing/);
+  assert.throws(() => parseOccupancyCsv("garbage"), /header missing/);
+
+  const messy = [
+    "PoleId,ParkingSpaceId,Street,Latitude,Longitude,VehicleType,LPP,OperatingPeriod,TimeUnit,PaymentUnit",
+    "100,100A,OK ROAD,22.28,114.18,A,120,D,15,4",
+    ",,,,",
+    "abc,def,ghi,NaN,NaN,Z,-5,UNKNOWN,0,-1",
+    '101,101A,"UNTERMINATED QUOTE,22.28,114.18',
+    "102,102A,VALID 2,22.29,114.17,,bad,ZZ,bad,bad",
+  ].join("\n");
+  const parsed = parseSpacesCsv(messy);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[1].lpp, 120); // sensible defaults on malformed numerics
+  assert.equal(parsed[1].pu, 4.0);
+});
+
+await test("PixelCollisionHash guarantees zero overlaps across 1,000 dense markers", () => {
+  const collider = new PixelCollisionHash(44, 23);
+  const placedCoords = [];
+  for (let i = 0; i < 1000; i++) {
+    // Cluster densely in a 300x300px area
+    const px = (i % 15) * 18;
+    const py = Math.floor(i / 15) * 6;
+    const res = collider.place(px, py, false);
+    if (res.placed) {
+      const fx = px + res.dx;
+      const fy = py + res.dy;
+      for (const prev of placedCoords) {
+        assert.ok(
+          Math.abs(prev.x - fx) >= 44 || Math.abs(prev.y - fy) >= 23,
+          `Overlap detected between (${prev.x},${prev.y}) and (${fx},${fy})`
+        );
+      }
+      placedCoords.push({ x: fx, y: fy });
+    }
+  }
+  assert.ok(placedCoords.length > 50, "Should cleanly place non-overlapping markers");
+});
+
+await test("200 consecutive live occupancy refresh cycles on 18,000 bays stay stable", () => {
+  const bays = generateSyntheticHkBays(18000);
+  const index = new SpatialBayIndex(bays);
+  const occMap = new Map();
+  const baseTs = hktEpoch(2026, 12, 30, 12, 0);
+  for (let i = 0; i < bays.length; i++) {
+    occMap.set(bays[i].id, {
+      meterStatus: "N",
+      status: i % 5 === 0 ? "V" : "O",
+      changedTs: baseTs - (i % 180) * 60000,
+    });
+  }
+
+  const t0 = performance.now();
+  for (let cycle = 0; cycle < 200; cycle++) {
+    index.applyOccupancyMap(occMap);
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.equal(index.bays.length, 18000);
+  assert.ok(elapsedMs < 3000, `200 refresh cycles took too long: ${elapsedMs.toFixed(1)}ms`);
+  console.log(`        (200 full-HK occupancy syncs in ${elapsedMs.toFixed(1)}ms = ${(elapsedMs / 200).toFixed(2)}ms/sync)`);
+});
+
+/* ============================================================================
+   PART 3: PERFORMANCE BENCHMARKS (18,000 FULL-HK BAYS — LEGACY vs NEW)
+   ============================================================================ */
+console.log("\n=== 3. SPEED BENCHMARKS (18,000 FULL-HK BAYS) ===");
+
+function generateSyntheticHkBays(count) {
+  const districts = [
+    ["Wan Chai", "灣仔", "Happy Valley", "跑馬地", 22.273, 114.184],
+    ["Central & Western", "中西區", "Sheung Wan", "上環", 22.286, 114.151],
+    ["Yau Tsim Mong", "油尖旺", "Mong Kok", "旺角", 22.319, 114.169],
+    ["Sham Shui Po", "深水埗", "Cheung Sha Wan", "長沙灣", 22.336, 114.156],
+    ["Kwun Tong", "觀塘", "Kwun Tong", "觀塘", 22.312, 114.225],
+    ["Sha Tin", "沙田", "Sha Tin", "沙田", 22.382, 114.188],
+    ["Tuen Mun", "屯門", "Tuen Mun", "屯門", 22.391, 113.977],
+    ["Yuen Long", "元朗", "Yuen Long", "元朗", 22.444, 114.027],
+  ];
+  const now = hktEpoch(2026, 12, 30, 14, 0);
+  const vts = ["A", "A", "A", "A", "G", "C"];
+  const lpps = [30, 60, 120, 120];
+  const ops = ["D", "D", "B", "A", "Q", "S", "J"];
+  const out = new Array(count);
+
+  for (let i = 0; i < count; i++) {
+    const d = districts[i % districts.length];
+    const jitterLat = ((i * 7919) % 1000) / 1000 * 0.018 - 0.009;
+    const jitterLng = ((i * 6271) % 1000) / 1000 * 0.018 - 0.009;
+    out[i] = {
+      id: `${1000 + Math.floor(i / 2)}${i % 2 === 0 ? "A" : "B"}`,
+      pole: String(1000 + Math.floor(i / 2)),
+      district: d[0],
+      districtTc: d[1],
+      subDistrict: d[2],
+      subDistrictTc: d[3],
+      street: `${d[2].toUpperCase()} STREET ${(i % 40) + 1}`,
+      streetTc: `${d[3]}街${(i % 40) + 1}號`,
+      section: "MAIN SECTION",
+      sectionTc: "主段",
+      lat: d[4] + jitterLat,
+      lng: d[5] + jitterLng,
+      vt: vts[i % vts.length],
+      lpp: lpps[i % lpps.length],
+      op: ops[i % ops.length],
+      tu: 15,
+      pu: 4.0,
+      meterStatus: i % 50 === 0 ? "NU" : "N",
+      status: i % 7 === 0 ? "V" : "O",
+      changedTs: now - ((i * 13) % 240) * 60000,
+    };
+  }
+  return out;
+}
+
+// Legacy O(N) scan + per-bay Date allocation (exact pattern from original index.html)
+function legacyGetFilteredAndClassify(bays, minLat, maxLat, minLng, maxLng, nowMs) {
+  const results = [];
+  for (let i = 0; i < bays.length; i++) {
+    const bay = bays[i];
+    if (bay.vt !== "A") continue;
+    // Original code classified ALL 18,000 bays BEFORE checking bounds!
+    const cls = classifyBay(bay, nowMs, { waitWindow: 20, displayMode: "time" });
+    const inView = bay.lat >= minLat && bay.lat <= maxLat && bay.lng >= minLng && bay.lng <= maxLng;
+    results.push({ bay, cls, inView });
+  }
+  return results.filter((x) => x.inView);
+}
+
+// Legacy O(N^2) Array.some() collision placement (exact pattern from original index.html)
+function legacyCollisionPlacement(points) {
+  const placed = [];
+  const offsets = [
+    [46, 0], [-46, 0], [0, -24], [0, 24],
+    [46, -24], [-46, 24], [46, 24], [-46, -24],
+    [92, 0], [-92, 0], [0, -48], [0, 48],
+  ];
+  for (let i = 0; i < points.length; i++) {
+    const pt = points[i];
+    let dx = 0, dy = 0;
+    const collides = (x, y) => placed.some((p) => Math.abs(p.x - x) < 44 && Math.abs(p.y - y) < 23);
+    if (collides(pt.x, pt.y)) {
+      for (const [ox, oy] of offsets) {
+        if (!collides(pt.x + ox, pt.y + oy)) {
+          dx = ox;
+          dy = oy;
+          break;
+        }
+      }
+    }
+    placed.push({ x: pt.x + dx, y: pt.y + dy });
+  }
+  return placed;
+}
+
+await test("Benchmark: Viewport Query + Classification (60 frames, 18,000 HK bays)", () => {
+  const bays = generateSyntheticHkBays(18000);
+  const index = new SpatialBayIndex(bays);
+  const nowMs = hktEpoch(2026, 12, 30, 14, 0);
+  // Typical Z17 Happy Valley viewport (~0.005 x 0.007 deg)
+  const minLat = 22.2705, maxLat = 22.2755, minLng = 114.1805, maxLng = 114.1875;
+
+  // Warmup
+  legacyGetFilteredAndClassify(bays, minLat, maxLat, minLng, maxLng, nowMs);
+  index.queryBBox(minLat, maxLat, minLng, maxLng, "A", "ALL");
+
+  const tLegacy0 = performance.now();
+  let legacyCount = 0;
+  for (let f = 0; f < 60; f++) {
+    legacyCount = legacyGetFilteredAndClassify(bays, minLat, maxLat, minLng, maxLng, nowMs).length;
+  }
+  const legacyMs = performance.now() - tLegacy0;
+
+  const tNew0 = performance.now();
+  let newCount = 0;
+  for (let f = 0; f < 60; f++) {
+    const hktNow = getHktParts(nowMs);
+    const opts = { hktNow, waitWindow: 5 + (f % 12) * 5, displayMode: "time" };
+    const vis = index.queryBBox(minLat, maxLat, minLng, maxLng, "A", "ALL");
+    const out = new Array(vis.length);
+    for (let i = 0; i < vis.length; i++) {
+      out[i] = classifyBay(vis[i], nowMs, opts);
+    }
+    newCount = out.length;
+  }
+  const newMs = performance.now() - tNew0;
+
+  assert.equal(newCount, legacyCount);
+  const speedup = legacyMs / Math.max(newMs, 0.001);
+  console.log(
+    `        Legacy 60 frames: ${legacyMs.toFixed(1)}ms (${(legacyMs / 60).toFixed(2)}ms/frame)` +
+    `\n        New    60 frames: ${newMs.toFixed(2)}ms (${(newMs / 60).toFixed(3)}ms/frame) -> ${speedup.toFixed(1)}x faster!`
+  );
+  assert.ok(newMs / 60 < 2.0, "Frame query+classify must stay under 2ms/frame (60fps budget = 16.6ms)");
+});
+
+await test("Benchmark: Collision Placement (400 dense bays, 30 frames)", () => {
+  const points = Array.from({ length: 400 }, (_, i) => ({
+    x: (i % 25) * 20,
+    y: Math.floor(i / 25) * 14,
+  }));
+
+  const tLegacy0 = performance.now();
+  for (let f = 0; f < 30; f++) legacyCollisionPlacement(points);
+  const legacyMs = performance.now() - tLegacy0;
+
+  const tNew0 = performance.now();
+  for (let f = 0; f < 30; f++) {
+    const h = new PixelCollisionHash(44, 23);
+    for (let i = 0; i < points.length; i++) {
+      h.place(points[i].x, points[i].y, false);
+    }
+  }
+  const newMs = performance.now() - tNew0;
+
+  const speedup = legacyMs / Math.max(newMs, 0.001);
+  console.log(
+    `        Legacy O(N^2) 30 frames: ${legacyMs.toFixed(1)}ms` +
+    `\n        New    O(1)   30 frames: ${newMs.toFixed(2)}ms -> ${speedup.toFixed(1)}x faster!`
+  );
+  assert.ok(newMs < legacyMs, "Spatial hash collision should beat O(N^2)");
+});
+
+await test("Benchmark: Full 18,000-row CSV parse + SpatialBayIndex build", () => {
+  const rows = [
+    "2026-12-30",
+    "PoleId,ParkingSpaceId,District,District_tc,SubDistrict,SubDistrict_tc,Street,Street_tc,SectionOfStreet,SectionOfStreet_tc,Latitude,Longitude,VehicleType,LPP,OperatingPeriod,TimeUnit,PaymentUnit",
+  ];
+  const occRows = ["ParkingSpaceId,ParkingMeterStatus,OccupancyStatus,OccupancyDateChanged"];
+  for (let i = 0; i < 18000; i++) {
+    const id = `${1000 + Math.floor(i / 2)}${i % 2 === 0 ? "A" : "B"}`;
+    const lat = (22.25 + (i % 200) * 0.001).toFixed(6);
+    const lng = (114.12 + Math.floor(i / 200) * 0.001).toFixed(6);
+    rows.push(`${1000 + Math.floor(i / 2)},${id},Wan Chai,灣仔,Happy Valley,跑馬地,WONG NAI CHUNG ROAD,黃泥涌道,RACECOURSE,馬場,${lat},${lng},A,120,D,15,4.0`);
+    occRows.push(`${id},N,${i % 5 === 0 ? "V" : "O"},12/30/2026 01:15:00 PM`);
+  }
+  const spaceText = rows.join("\n");
+  const occText = occRows.join("\n");
+
+  const t0 = performance.now();
+  const spaces = parseSpacesCsv(spaceText);
+  const occ = parseOccupancyCsv(occText);
+  const merged = mergeSpaceAndOccupancy(spaces, occ);
+  const index = new SpatialBayIndex(merged);
+  const totalMs = performance.now() - t0;
+
+  assert.equal(index.bays.length, 18000);
+  assert.ok(index.cells.size > 100);
+  console.log(`        (18,000-row Space + Occupancy CSV parse + Spatial Grid build: ${totalMs.toFixed(1)}ms)`);
+  assert.ok(totalMs < 1500, `CSV parse + index build took too long: ${totalMs.toFixed(1)}ms`);
+});
+
+await test("Street & District aggregation prioritizes Free & Prime areas cleanly", () => {
+  const now = hktEpoch(2026, 12, 30, 14, 0);
+  const bays = buildDemoBays(now);
+  const hktNow = getHktParts(now);
+  const items = bays.map((bay) => ({ bay, cls: classifyBay(bay, now, { hktNow }) }));
+
+  const streets = aggregateGroups(items, "street");
+  const districts = aggregateGroups(items, "district");
+
+  assert.ok(streets.length >= 8);
+  assert.ok(districts.length >= 3);
+  // First street must have >= Free count than last street
+  assert.ok(streets[0].free >= streets[streets.length - 1].free);
+  assert.ok(districts[0].free >= districts[districts.length - 1].free);
+});
+
+console.log(`\n========================================`);
+console.log(`TOTAL: ${passed} passed, ${failed} failed`);
+console.log(`========================================\n`);
+
+if (failed > 0) process.exit(1);

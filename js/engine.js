@@ -1,0 +1,1001 @@
+/**
+ * Parking Easy — Core Spatial, Scheduling & Classification Engine
+ * Pure ES Module (zero DOM/Leaflet dependencies) shared by browser app,
+ * Netlify serverless function, and Node.js automated test suite.
+ */
+
+/* ============================================================================
+   1. GAZETTED HONG KONG GENERAL HOLIDAYS (2026–2027, GovHK)
+   Used for official Transport Department operating period rules.
+   Keys are HKT integer YYYYMMDD for O(1) lookup.
+   ============================================================================ */
+export const HK_PUBLIC_HOLIDAYS = new Set([
+  // 2026 Gazetted General Holidays (excluding Sundays, handled via dow === 0)
+  20260101, // The first day of January
+  20260217, // Lunar New Year's Day
+  20260218, // Second day of Lunar New Year
+  20260219, // Third day of Lunar New Year
+  20260403, // Good Friday
+  20260404, // Day following Good Friday
+  20260406, // Day following Ching Ming Festival (substitution)
+  20260407, // Day following Easter Monday (additional substitution)
+  20260501, // Labour Day
+  20260525, // Day following Birthday of the Buddha (substitution)
+  20260619, // Tuen Ng Festival
+  20260701, // HKSAR Establishment Day
+  20260926, // Day following Chinese Mid-Autumn Festival
+  20261001, // National Day
+  20261019, // Day following Chung Yeung Festival (substitution)
+  20261225, // Christmas Day
+  20261226, // First weekday after Christmas Day
+
+  // 2027 Gazetted General Holidays (excluding Sundays)
+  20270101, // The first day of January
+  20270206, // Lunar New Year's Day
+  20270208, // Third day of Lunar New Year
+  20270209, // Fourth day of Lunar New Year (substitution)
+  20270326, // Good Friday
+  20270327, // Day following Good Friday
+  20270329, // Easter Monday
+  20270405, // Ching Ming Festival
+  20270501, // Labour Day
+  20270513, // Birthday of the Buddha
+  20270609, // Tuen Ng Festival
+  20270701, // HKSAR Establishment Day
+  20270916, // Day following Chinese Mid-Autumn Festival
+  20271001, // National Day
+  20271008, // Chung Yeung Festival
+  20271225, // Christmas Day
+  20271227, // First weekday after Christmas Day
+]);
+
+export function getHktParts(epochMs) {
+  const shifted = new Date(epochMs + 28800000); // UTC+8 exact (HK has no DST)
+  const year = shifted.getUTCFullYear();
+  const month = shifted.getUTCMonth() + 1;
+  const day = shifted.getUTCDate();
+  const dow = shifted.getUTCDay(); // 0 = Sun, 6 = Sat
+  const hour = shifted.getUTCHours();
+  const minute = shifted.getUTCMinutes();
+  const dayKey = year * 10000 + month * 100 + day;
+  return {
+    year,
+    month,
+    day,
+    dow,
+    hour,
+    minute,
+    dayKey,
+    minsOfDay: hour * 60 + minute,
+    isSunOrPh: dow === 0 || HK_PUBLIC_HOLIDAYS.has(dayKey),
+    isHoliday: HK_PUBLIC_HOLIDAYS.has(dayKey),
+  };
+}
+
+/* ============================================================================
+   2. OFFICIAL TRANSPORT DEPARTMENT OPERATING PERIOD RULES (DATA SPEC)
+   Returns one of: "metered" | "free_offhours" | "no_parking"
+   ============================================================================ */
+function makeSchedule(label, evalFn) {
+  return { label, eval: evalFn };
+}
+
+const SCHED_A = makeSchedule(
+  "Mon–Sat 08:00–00:00 (Free Sun & PH)",
+  (h) => (!h.isSunOrPh && h.minsOfDay >= 480 ? "metered" : "free_offhours")
+);
+const SCHED_B = makeSchedule(
+  "Mon–Sat 08:00–20:00 (Free Sun & PH)",
+  (h) => (!h.isSunOrPh && h.minsOfDay >= 480 && h.minsOfDay < 1200 ? "metered" : "free_offhours")
+);
+const SCHED_D = makeSchedule(
+  "Mon–Sat 08:00–00:00 · Sun & PH 10:00–22:00",
+  (h) =>
+    h.isSunOrPh
+      ? h.minsOfDay >= 600 && h.minsOfDay < 1320
+        ? "metered"
+        : "free_offhours"
+      : h.minsOfDay >= 480
+      ? "metered"
+      : "free_offhours"
+);
+const SCHED_E = makeSchedule(
+  "Daily 07:00–20:00",
+  (h) => (h.minsOfDay >= 420 && h.minsOfDay < 1200 ? "metered" : "free_offhours")
+);
+const SCHED_F = makeSchedule(
+  "Daily 08:00–21:00",
+  (h) => (h.minsOfDay >= 480 && h.minsOfDay < 1260 ? "metered" : "free_offhours")
+);
+const SCHED_G = makeSchedule(
+  "Daily 07:00–19:00",
+  (h) => (h.minsOfDay >= 420 && h.minsOfDay < 1140 ? "metered" : "free_offhours")
+);
+const SCHED_H = makeSchedule(
+  "Daily 08:00–20:00",
+  (h) => (h.minsOfDay >= 480 && h.minsOfDay < 1200 ? "metered" : "free_offhours")
+);
+const SCHED_J = makeSchedule(
+  "Daily 08:00–00:00",
+  (h) => (h.minsOfDay >= 480 ? "metered" : "free_offhours")
+);
+const SCHED_N = makeSchedule(
+  "Daily 19:00–00:00 (Evening Only)",
+  (h) => (h.minsOfDay >= 1140 ? "metered" : "free_offhours")
+);
+const SCHED_P = makeSchedule(
+  "Mon–Sat 08:00–20:00 (No Parking Sun)",
+  (h) => {
+    if (h.dow === 0) return "no_parking";
+    return h.minsOfDay >= 480 && h.minsOfDay < 1200 ? "metered" : "free_offhours";
+  }
+);
+const SCHED_Q = makeSchedule(
+  "Mon–Sat 08:00–20:00 · Sun & PH 10:00–22:00",
+  (h) =>
+    h.isSunOrPh
+      ? h.minsOfDay >= 600 && h.minsOfDay < 1320
+        ? "metered"
+        : "free_offhours"
+      : h.minsOfDay >= 480 && h.minsOfDay < 1200
+      ? "metered"
+      : "free_offhours"
+);
+const SCHED_S = makeSchedule(
+  "No Park Mon–Fri 08–17 · Mon–Fri 17–00 · Sat 08–00 · Sun/PH 10–22",
+  (h) => {
+    if (h.isSunOrPh) {
+      return h.minsOfDay >= 600 && h.minsOfDay < 1320 ? "metered" : "free_offhours";
+    }
+    if (h.dow === 6) {
+      return h.minsOfDay >= 480 ? "metered" : "free_offhours";
+    }
+    if (h.minsOfDay >= 480 && h.minsOfDay < 1020) return "no_parking";
+    return h.minsOfDay >= 1020 ? "metered" : "free_offhours";
+  }
+);
+const SCHED_T = makeSchedule(
+  "Mon–Fri 17:30–00:00 · Sat 08:00–00:00 · Sun & PH 10:00–22:00",
+  (h) => {
+    if (h.isSunOrPh) {
+      return h.minsOfDay >= 600 && h.minsOfDay < 1320 ? "metered" : "free_offhours";
+    }
+    if (h.dow === 6) {
+      return h.minsOfDay >= 480 ? "metered" : "free_offhours";
+    }
+    return h.minsOfDay >= 1050 ? "metered" : "free_offhours";
+  }
+);
+
+export const OPERATING_SCHEDULES = {
+  A: SCHED_A, "3A": SCHED_A,
+  B: SCHED_B, "3B": SCHED_B,
+  D: SCHED_D, "3D": SCHED_D,
+  E: SCHED_E, "3E": SCHED_E,
+  F: SCHED_F, "3F": SCHED_F,
+  G: SCHED_G, "3G": SCHED_G,
+  H: SCHED_H, "3H": SCHED_H,
+  J: SCHED_J, "4J": SCHED_J, "7J": SCHED_J,
+  N: SCHED_N, "4N": SCHED_N,
+  P: SCHED_P, "4P": SCHED_P,
+  Q: SCHED_Q, "4Q": SCHED_Q,
+  S: SCHED_S, "4S": SCHED_S,
+  T: SCHED_T, "5T": SCHED_T,
+};
+
+export function evaluateOperatingStatus(opCode, hktOrEpochMs) {
+  const hkt = typeof hktOrEpochMs === "number" ? getHktParts(hktOrEpochMs) : hktOrEpochMs;
+  const rule = OPERATING_SCHEDULES[opCode] || SCHED_D;
+  return rule.eval(hkt);
+}
+
+/* ============================================================================
+   3. HIGH-SPEED CSV PARSING & TIMESTAMP ENGINE
+   ============================================================================ */
+export function parseCsvLine(line) {
+  // Fast path: 99% of DATA.GOV.HK CSV rows contain no quotes
+  if (line.indexOf('"') === -1) {
+    return line.split(",");
+  }
+  const out = [];
+  let cur = "";
+  let inQuotes = false;
+  const len = line.length;
+  for (let i = 0; i < len; i++) {
+    const ch = line.charCodeAt(i);
+    if (inQuotes) {
+      if (ch === 34) { // '"'
+        if (i + 1 < len && line.charCodeAt(i + 1) === 34) {
+          cur += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cur += line[i];
+      }
+    } else if (ch === 34) {
+      inQuotes = true;
+    } else if (ch === 44) { // ','
+      out.push(cur);
+      cur = "";
+    } else {
+      cur += line[i];
+    }
+  }
+  out.push(cur);
+  return out;
+}
+
+/**
+ * Parses HKT timestamps from DATA.GOV.HK occupancy CSV.
+ * Supports:
+ *  - Official TD format: "MM/DD/YYYY hh:mm:ss AM/PM" (e.g. "01/20/2021 01:00:00 PM")
+ *  - 24h slash format:   "MM/DD/YYYY HH:mm:ss"
+ *  - ISO-like format:    "YYYY-MM-DD HH:mm:ss" or "YYYY-MM-DDTHH:mm:ss"
+ * Returns UTC epoch ms, or null if invalid.
+ */
+export function parseHktCsvTimestamp(raw) {
+  if (!raw) return null;
+  const s = raw.trim();
+  if (s.length < 16) return null;
+
+  let year, month, day, hour, minute, second;
+
+  // Fast check: ISO-like starts with 4-digit year followed by '-' or '/'
+  const c4 = s.charCodeAt(4);
+  if (c4 === 45 || c4 === 47) {
+    const m = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+    if (!m) return null;
+    year = +m[1];
+    month = +m[2];
+    day = +m[3];
+    hour = +m[4];
+    minute = +m[5];
+    second = m[6] ? +m[6] : 0;
+  } else {
+    // Official TD format: MM/DD/YYYY hh:mm:ss AM/PM (or 24h without AM/PM)
+    const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2}):(\d{2})(?:\s+(AM|PM))?$/i);
+    if (!m) return null;
+    month = +m[1];
+    day = +m[2];
+    year = +m[3];
+    hour = +m[4];
+    minute = +m[5];
+    second = +m[6];
+    const ampm = m[7] ? m[7].toUpperCase() : null;
+    if (ampm) {
+      if (hour < 1 || hour > 12) return null;
+      if (ampm === "PM" && hour < 12) hour += 12;
+      else if (ampm === "AM" && hour === 12) hour = 0;
+    }
+  }
+
+  if (
+    year < 2015 || year > 2100 ||
+    month < 1 || month > 12 ||
+    day < 1 || day > 31 ||
+    hour < 0 || hour > 23 ||
+    minute < 0 || minute > 59 ||
+    second < 0 || second > 59
+  ) {
+    return null;
+  }
+
+  // Validate calendar day (reject e.g. Feb 30)
+  const utcMs = Date.UTC(year, month - 1, day, hour - 8, minute, second);
+  const check = new Date(utcMs + 28800000);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() + 1 !== month ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return utcMs;
+}
+
+/**
+ * High-speed parser for DATA.GOV.HK parkingspaces.csv (~18,000 rows).
+ * Filters out internal test poles (PoleId > 90000) and invalid coordinates.
+ */
+export function parseSpacesCsv(text) {
+  if (!text) return [];
+  const clean = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const lines = clean.split(/\r?\n/);
+
+  let hdrIdx = -1;
+  for (let i = 0; i < Math.min(lines.length, 20); i++) {
+    if (lines[i].startsWith("PoleId,")) {
+      hdrIdx = i;
+      break;
+    }
+  }
+  if (hdrIdx === -1) throw new Error("Space CSV header missing");
+
+  const h = parseCsvLine(lines[hdrIdx]).map((x) => x.trim());
+  const idx = (k) => h.indexOf(k);
+  const iPole = idx("PoleId");
+  const iId = idx("ParkingSpaceId");
+  const iDist = idx("District");
+  const iDistTc = idx("District_tc");
+  const iSub = idx("SubDistrict");
+  const iSubTc = idx("SubDistrict_tc");
+  const iSt = idx("Street");
+  const iStTc = idx("Street_tc");
+  const iSec = idx("SectionOfStreet");
+  const iSecTc = idx("SectionOfStreet_tc");
+  const iLat = idx("Latitude");
+  const iLng = idx("Longitude");
+  const iVt = idx("VehicleType");
+  const iLpp = idx("LPP");
+  const iOp = idx("OperatingPeriod");
+  const iTu = idx("TimeUnit");
+  const iPu = idx("PaymentUnit");
+
+  if (iPole === -1 || iId === -1 || iLat === -1 || iLng === -1) {
+    throw new Error("Space CSV required columns missing");
+  }
+
+  const list = [];
+  const seenIds = new Set();
+
+  for (let i = hdrIdx + 1, len = lines.length; i < len; i++) {
+    const line = lines[i];
+    if (!line || line.length < 10) continue;
+    const c = parseCsvLine(line);
+    const poleNum = parseInt(c[iPole], 10);
+    if (!Number.isFinite(poleNum) || poleNum <= 0 || poleNum > 90000) continue;
+
+    const id = (c[iId] || "").trim();
+    if (!id || seenIds.has(id)) continue;
+
+    const lat = parseFloat(c[iLat]);
+    const lng = parseFloat(c[iLng]);
+    // Hong Kong bounding box sanity check (lat 22.12..22.60, lng 113.80..114.48)
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+    if (lat < 22.1 || lat > 22.62 || lng < 113.78 || lng > 114.5) continue;
+
+    seenIds.add(id);
+    const vtRaw = iVt >= 0 ? (c[iVt] || "A").trim().toUpperCase() : "A";
+    const lppRaw = iLpp >= 0 ? parseInt(c[iLpp], 10) : 120;
+    const opRaw = iOp >= 0 ? (c[iOp] || "D").trim().toUpperCase() : "D";
+    const tuRaw = iTu >= 0 ? parseInt(c[iTu], 10) : 15;
+    const puRaw = iPu >= 0 ? parseFloat(c[iPu]) : 4.0;
+
+    list.push({
+      id,
+      pole: String(poleNum),
+      district: iDist >= 0 ? (c[iDist] || "").trim() : "",
+      districtTc: iDistTc >= 0 ? (c[iDistTc] || "").trim() : "",
+      subDistrict: iSub >= 0 ? (c[iSub] || "").trim() : "",
+      subDistrictTc: iSubTc >= 0 ? (c[iSubTc] || "").trim() : "",
+      street: iSt >= 0 ? (c[iSt] || "").trim() : "",
+      streetTc: iStTc >= 0 ? (c[iStTc] || "").trim() : "",
+      section: iSec >= 0 ? (c[iSec] || "").trim() : "",
+      sectionTc: iSecTc >= 0 ? (c[iSecTc] || "").trim() : "",
+      lat,
+      lng,
+      vt: vtRaw || "A",
+      lpp: Number.isFinite(lppRaw) && lppRaw > 0 ? lppRaw : 120,
+      op: opRaw || "D",
+      tu: Number.isFinite(tuRaw) && tuRaw > 0 ? tuRaw : 15,
+      pu: Number.isFinite(puRaw) && puRaw >= 0 ? puRaw : 4.0,
+    });
+  }
+
+  return list;
+}
+
+/**
+ * High-speed parser for DATA.GOV.HK occupancystatus.csv.
+ * Returns Map<ParkingSpaceId, { meterStatus, status, changedTs }>
+ */
+export function parseOccupancyCsv(text) {
+  const mapOcc = new Map();
+  if (!text) return mapOcc;
+  const clean = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const lines = clean.split(/\r?\n/);
+
+  let hdrIdx = -1;
+  for (let i = 0; i < Math.min(lines.length, 20); i++) {
+    if (lines[i].startsWith("ParkingSpaceId,")) {
+      hdrIdx = i;
+      break;
+    }
+  }
+  if (hdrIdx === -1) throw new Error("Occupancy CSV header missing");
+
+  const h = parseCsvLine(lines[hdrIdx]).map((x) => x.trim());
+  const iId = h.indexOf("ParkingSpaceId");
+  const iM = h.indexOf("ParkingMeterStatus");
+  const iS = h.indexOf("OccupancyStatus");
+  const iD = h.indexOf("OccupancyDateChanged");
+
+  if (iId === -1 || iS === -1) {
+    throw new Error("Occupancy CSV required columns missing");
+  }
+
+  for (let i = hdrIdx + 1, len = lines.length; i < len; i++) {
+    const line = lines[i];
+    if (!line || line.length < 4) continue;
+    const c = parseCsvLine(line);
+    const id = (c[iId] || "").trim();
+    if (!id) continue;
+
+    mapOcc.set(id, {
+      meterStatus: iM >= 0 ? (c[iM] || "N").trim().toUpperCase() : "N",
+      status: (c[iS] || "").trim().toUpperCase(),
+      changedTs: iD >= 0 ? parseHktCsvTimestamp(c[iD]) : null,
+    });
+  }
+  return mapOcc;
+}
+
+/**
+ * Merges static space array and occupancy map in-place or into fresh objects.
+ */
+export function mergeSpaceAndOccupancy(spaces, occMap) {
+  const out = new Array(spaces.length);
+  for (let i = 0; i < spaces.length; i++) {
+    const s = spaces[i];
+    const occ = occMap ? occMap.get(s.id) : null;
+    out[i] = {
+      ...s,
+      meterStatus: occ ? occ.meterStatus : "NU",
+      status: occ ? occ.status : "U",
+      changedTs: occ ? occ.changedTs : null,
+    };
+  }
+  return out;
+}
+
+/* ============================================================================
+   4. UNIFORM SPATIAL GRID & O(1) BAY SEARCH INDEX
+   Cell size: 0.004 deg (~444m lat x ~410m lng in Hong Kong).
+   Eliminates O(N) full-HK scans on pan/zoom/slider drag.
+   ============================================================================ */
+export class SpatialBayIndex {
+  constructor(bays = [], cellSize = 0.004) {
+    this.cellSize = cellSize;
+    this.invCell = 1 / cellSize;
+    this.cells = new Map();
+    this.byId = new Map();
+    this.byPole = new Map();
+    this.streetBuckets = new Map(); // normalized street -> first bay sample + count
+    this.bays = bays;
+    if (bays.length > 0) this.rebuild(bays);
+  }
+
+  _cellKey(cx, cy) {
+    // Pack two signed 16-bit integers cleanly into a single 32-bit int key (zero string alloc!)
+    return ((cx + 32768) << 16) | ((cy + 32768) & 0xffff);
+  }
+
+  rebuild(bays) {
+    this.bays = bays;
+    this.cells.clear();
+    this.byId.clear();
+    this.byPole.clear();
+    this.streetBuckets.clear();
+
+    const inv = this.invCell;
+    for (let i = 0, len = bays.length; i < len; i++) {
+      const b = bays[i];
+      const cx = Math.floor(b.lng * inv);
+      const cy = Math.floor(b.lat * inv);
+      const key = this._cellKey(cx, cy);
+      let bucket = this.cells.get(key);
+      if (!bucket) {
+        bucket = [];
+        this.cells.set(key, bucket);
+      }
+      bucket.push(b);
+
+      const idKey = b.id.toUpperCase();
+      this.byId.set(idKey, b);
+
+      let poleList = this.byPole.get(b.pole);
+      if (!poleList) {
+        poleList = [];
+        this.byPole.set(b.pole, poleList);
+      }
+      poleList.push(b);
+
+      if (b.street) {
+        const stKey = b.street.toUpperCase();
+        if (!this.streetBuckets.has(stKey)) {
+          this.streetBuckets.set(stKey, {
+            street: b.street,
+            streetTc: b.streetTc || "",
+            bay: b,
+          });
+        }
+      }
+    }
+  }
+
+  /**
+   * Updates occupancy fields on existing indexed bays in O(N) without rebuilding the spatial grid!
+   */
+  applyOccupancyMap(occMap) {
+    const bays = this.bays;
+    for (let i = 0, len = bays.length; i < len; i++) {
+      const b = bays[i];
+      const occ = occMap.get(b.id);
+      if (occ) {
+        b.meterStatus = occ.meterStatus;
+        b.status = occ.status;
+        b.changedTs = occ.changedTs;
+      } else {
+        b.meterStatus = "NU";
+        b.status = "U";
+        b.changedTs = null;
+      }
+    }
+  }
+
+  /**
+   * Queries bays inside [minLat, maxLat, minLng, maxLng] in O(k) where k = visible cells.
+   */
+  queryBBox(minLat, maxLat, minLng, maxLng, vehicleType = "ALL", lppFilter = "ALL") {
+    const inv = this.invCell;
+    const minCx = Math.floor(minLng * inv);
+    const maxCx = Math.floor(maxLng * inv);
+    const minCy = Math.floor(minLat * inv);
+    const maxCy = Math.floor(maxLat * inv);
+
+    const filterVt = vehicleType !== "ALL";
+    const filterLpp = lppFilter !== "ALL";
+    const targetLpp = filterLpp ? Number(lppFilter) : 0;
+
+    // If bbox spans more cells than total populated cells, iterate populated cells directly
+    const cellSpan = (maxCx - minCx + 1) * (maxCy - minCy + 1);
+    const out = [];
+
+    if (cellSpan > this.cells.size * 2) {
+      for (const bucket of this.cells.values()) {
+        for (let i = 0, len = bucket.length; i < len; i++) {
+          const b = bucket[i];
+          if (b.lat < minLat || b.lat > maxLat || b.lng < minLng || b.lng > maxLng) continue;
+          if (filterVt && b.vt !== vehicleType) continue;
+          if (filterLpp && b.lpp !== targetLpp) continue;
+          out.push(b);
+        }
+      }
+      return out;
+    }
+
+    for (let cx = minCx; cx <= maxCx; cx++) {
+      for (let cy = minCy; cy <= maxCy; cy++) {
+        const bucket = this.cells.get(this._cellKey(cx, cy));
+        if (!bucket) continue;
+        for (let i = 0, len = bucket.length; i < len; i++) {
+          const b = bucket[i];
+          if (b.lat < minLat || b.lat > maxLat || b.lng < minLng || b.lng > maxLng) continue;
+          if (filterVt && b.vt !== vehicleType) continue;
+          if (filterLpp && b.lpp !== targetLpp) continue;
+          out.push(b);
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Fast multi-mode search: exact Bay ID -> Pole ID -> Bay prefix -> Street (EN or TC).
+   */
+  search(rawQuery) {
+    const q = (rawQuery || "").trim();
+    if (!q) return null;
+    const upper = q.toUpperCase();
+
+    // 1. Exact Bay ID (O(1))
+    const exact = this.byId.get(upper);
+    if (exact) return { type: "bay", bay: exact };
+
+    // 2. Exact Pole ID (O(1))
+    const poleList = this.byPole.get(upper);
+    if (poleList && poleList.length > 0) {
+      return { type: "pole", bay: poleList[0], bays: poleList };
+    }
+
+    // 3. Bay ID prefix
+    for (const [idKey, bay] of this.byId) {
+      if (idKey.startsWith(upper)) return { type: "bay", bay };
+    }
+
+    // 4. Street name (English or Traditional Chinese)
+    for (const [stKey, entry] of this.streetBuckets) {
+      if (stKey.includes(upper) || (entry.streetTc && entry.streetTc.includes(q))) {
+        return { type: "street", bay: entry.bay, street: entry.street, streetTc: entry.streetTc };
+      }
+    }
+
+    return null;
+  }
+}
+
+/* ============================================================================
+   5. CLASSIFICATION & FORMATTING ENGINE
+   ============================================================================ */
+export const TOPUP_GRACE_MIN = 20;
+
+export function pad2(n) {
+  return n < 10 ? "0" + n : String(n);
+}
+
+export function formatDuration(mins) {
+  if (mins >= 720) return "12h+";
+  const m = Math.max(0, Math.round(mins));
+  if (m < 60) return m + "m";
+  const h = (m / 60) | 0;
+  const rem = m % 60;
+  return rem === 0 ? h + "h" : h + "h " + rem + "m";
+}
+
+export function formatHktFull(ts, hktNow) {
+  const p = getHktParts(ts);
+  const hhmm = pad2(p.hour) + ":" + pad2(p.minute);
+  if (p.dayKey < hktNow.dayKey) {
+    return `Yest. ${hhmm} (${pad2(p.day)}/${pad2(p.month)})`;
+  }
+  return `Today ${hhmm}`;
+}
+
+export function formatTitleCase(str) {
+  if (!str) return "";
+  return str.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+export function formatRate(lpp, pu, tu) {
+  const lppText = lpp >= 60 ? `${lpp / 60}h max` : `${lpp}m max`;
+  const price = Number.isInteger(pu) ? String(pu) : Number(pu).toFixed(2).replace(/\.?0+$/, "");
+  return `${lppText} · $${price}/${tu}m`;
+}
+
+/**
+ * Classifies a single bay with zero wasted Date allocations when hktNow is provided.
+ * Tiers: "free" | "prime" | "fresh" | "topup" | "offhours" | "nopark" | "unknown"
+ */
+export function classifyBay(bay, nowMs, opts = {}) {
+  const hktNow = opts.hktNow || getHktParts(nowMs);
+  const displayMode = opts.displayMode || "time";
+  const waitWindow = opts.waitWindow !== undefined ? opts.waitWindow : 20;
+
+  const opState = evaluateOperatingStatus(bay.op, hktNow);
+
+  if (opState === "no_parking") {
+    return {
+      tier: "nopark",
+      pillText: "NO PK",
+      statusLabel: "No Parking Allowed Now",
+      elapsedMin: null,
+      arrivalHkt: "—",
+    };
+  }
+
+  if (bay.meterStatus === "NU") {
+    return {
+      tier: "offhours",
+      pillText: "N/A",
+      statusLabel: "Meter Out of Service",
+      elapsedMin: null,
+      arrivalHkt: "—",
+    };
+  }
+
+  if (opState === "free_offhours") {
+    return {
+      tier: "offhours",
+      pillText: "OFF",
+      statusLabel: hktNow.isHoliday ? "Free Today (HK Public Holiday)" : "Outside Operating Hours (Free)",
+      elapsedMin: bay.changedTs ? Math.max(0, (nowMs - bay.changedTs) / 60000) : null,
+      arrivalHkt: bay.changedTs ? formatHktFull(bay.changedTs, hktNow) : "—",
+    };
+  }
+
+  if (bay.status === "V") {
+    const elapsedMin = bay.changedTs !== null && bay.changedTs !== undefined
+      ? Math.max(0, (nowMs - bay.changedTs) / 60000)
+      : null;
+    return {
+      tier: "free",
+      pillText: "FREE",
+      statusLabel: "Vacant Now",
+      elapsedMin,
+      arrivalHkt: bay.changedTs ? formatHktFull(bay.changedTs, hktNow) : "Vacant",
+    };
+  }
+
+  if (bay.status !== "O") {
+    return {
+      tier: "unknown",
+      pillText: "?",
+      statusLabel: "Sensor Status Unknown",
+      elapsedMin: null,
+      arrivalHkt: "—",
+    };
+  }
+
+  // Occupied ("O") without valid timestamp -> do NOT fabricate a 0m "Freshly Parked" time!
+  if (bay.changedTs === null || bay.changedTs === undefined || !Number.isFinite(bay.changedTs)) {
+    return {
+      tier: "unknown",
+      pillText: "OCC",
+      statusLabel: "Occupied (arrival time unavailable)",
+      elapsedMin: null,
+      arrivalHkt: "Unavailable",
+    };
+  }
+
+  const elapsedMin = Math.max(0, (nowMs - bay.changedTs) / 60000);
+  const arrHkt = getHktParts(bay.changedTs);
+  const isPrevDay = arrHkt.dayKey < hktNow.dayKey;
+
+  const pillText =
+    displayMode === "time"
+      ? isPrevDay
+        ? "Yest."
+        : pad2(arrHkt.hour) + ":" + pad2(arrHkt.minute)
+      : formatDuration(elapsedMin);
+
+  const lpp = bay.lpp || 120;
+  const primeStart = Math.max(0, lpp - waitWindow);
+  const primeEnd = lpp + TOPUP_GRACE_MIN;
+
+  let tier;
+  let statusLabel;
+  if (elapsedMin >= primeStart && elapsedMin <= primeEnd) {
+    tier = "prime";
+    const remain = Math.round(lpp - elapsedMin);
+    const limitTxt = lpp >= 60 ? `${lpp / 60}h` : `${lpp}m`;
+    statusLabel =
+      remain >= 0
+        ? `Prime to Wait (~${remain}m to ${limitTxt} limit)`
+        : `Prime to Wait (${Math.abs(remain)}m past limit)`;
+  } else if (elapsedMin > primeEnd) {
+    tier = "topup";
+    statusLabel =
+      isPrevDay || elapsedMin >= 720
+        ? "Overnight / Likely HKeMeter Top-Up"
+        : "Likely HKeMeter Top-Up (>20m past limit)";
+  } else {
+    tier = "fresh";
+    statusLabel = "Freshly Parked";
+  }
+
+  return {
+    tier,
+    pillText,
+    statusLabel,
+    elapsedMin,
+    arrivalHkt: formatHktFull(bay.changedTs, hktNow),
+  };
+}
+
+/* ============================================================================
+   6. O(1) 2D PIXEL COLLISION HASH FOR MARKER LAYOUT
+   Replaces O(N^2) Array.some() collision loop.
+   ============================================================================ */
+const SPIRAL_OFFSETS = [
+  [0, 0],
+  [46, 0], [-46, 0], [0, -24], [0, 24],
+  [46, -24], [-46, 24], [46, 24], [-46, -24],
+  [92, 0], [-92, 0], [0, -48], [0, 48],
+  [92, -24], [-92, 24], [92, 24], [-92, -24],
+];
+
+export class PixelCollisionHash {
+  constructor(minDx = 44, minDy = 23) {
+    this.minDx = minDx;
+    this.minDy = minDy;
+    this.invDx = 1 / minDx;
+    this.invDy = 1 / minDy;
+    this.buckets = new Map();
+  }
+
+  _key(bx, by) {
+    return ((bx + 32768) << 16) | ((by + 32768) & 0xffff);
+  }
+
+  collides(x, y) {
+    const bx = Math.floor(x * this.invDx);
+    const by = Math.floor(y * this.invDy);
+    const minDx = this.minDx;
+    const minDy = this.minDy;
+
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        const list = this.buckets.get(this._key(bx + dx, by + dy));
+        if (!list) continue;
+        for (let i = 0, len = list.length; i < len; i++) {
+          const p = list[i];
+          if (Math.abs(p.x - x) < minDx && Math.abs(p.y - y) < minDy) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  insert(x, y) {
+    const bx = Math.floor(x * this.invDx);
+    const by = Math.floor(y * this.invDy);
+    const key = this._key(bx, by);
+    let list = this.buckets.get(key);
+    if (!list) {
+      list = [];
+      this.buckets.set(key, list);
+    }
+    list.push({ x, y });
+  }
+
+  /**
+   * Finds a non-colliding offset for (px, py) in O(1) expected time.
+   * Returns { dx, dy, placed: boolean }.
+   */
+  place(px, py, allowOverlapFallback = false) {
+    for (let i = 0; i < SPIRAL_OFFSETS.length; i++) {
+      const ox = SPIRAL_OFFSETS[i][0];
+      const oy = SPIRAL_OFFSETS[i][1];
+      if (!this.collides(px + ox, py + oy)) {
+        this.insert(px + ox, py + oy);
+        return { dx: ox, dy: oy, placed: true };
+      }
+    }
+    if (allowOverlapFallback) {
+      this.insert(px, py);
+      return { dx: 0, dy: 0, placed: true };
+    }
+    return { dx: 0, dy: 0, placed: false };
+  }
+}
+
+/* ============================================================================
+   7. MULTI-ZOOM AGGREGATION (STREET LEVEL Z15-16 & DISTRICT LEVEL Z12-14)
+   ============================================================================ */
+export function aggregateGroups(classifiedItems, mode = "street") {
+  const groups = new Map();
+  for (let i = 0, len = classifiedItems.length; i < len; i++) {
+    const { bay, cls } = classifiedItems[i];
+    const key =
+      mode === "district"
+        ? bay.subDistrict || bay.district || bay.street || "HK"
+        : bay.street || "UNKNOWN";
+    let g = groups.get(key);
+    if (!g) {
+      g = {
+        key,
+        name: mode === "district" ? (bay.subDistrict || bay.district || bay.street || "HK") : (bay.street || "UNKNOWN"),
+        nameTc: mode === "district" ? (bay.subDistrictTc || bay.districtTc || bay.streetTc || "") : (bay.streetTc || ""),
+        latSum: 0,
+        lngSum: 0,
+        minLat: bay.lat,
+        maxLat: bay.lat,
+        minLng: bay.lng,
+        maxLng: bay.lng,
+        count: 0,
+        free: 0,
+        prime: 0,
+      };
+      groups.set(key, g);
+    }
+    g.latSum += bay.lat;
+    g.lngSum += bay.lng;
+    if (bay.lat < g.minLat) g.minLat = bay.lat;
+    if (bay.lat > g.maxLat) g.maxLat = bay.lat;
+    if (bay.lng < g.minLng) g.minLng = bay.lng;
+    if (bay.lng > g.maxLng) g.maxLng = bay.lng;
+    g.count += 1;
+    if (cls.tier === "free") g.free += 1;
+    else if (cls.tier === "prime") g.prime += 1;
+  }
+
+  const out = [];
+  for (const g of groups.values()) {
+    g.lat = g.latSum / g.count;
+    g.lng = g.lngSum / g.count;
+    out.push(g);
+  }
+  // Prioritize groups with Free bays, then Prime bays, then total bay count
+  out.sort((a, b) => (b.free - a.free) || (b.prime - a.prime) || (b.count - a.count));
+  return out;
+}
+
+/* ============================================================================
+   8. REAL HONG KONG DEMO BAYS (DATA.GOV.HK — POKFULAM / HAPPY VALLEY / CWB)
+   ============================================================================ */
+export const REAL_HK_BAYS = [
+  // Northcote Close / Sassoon Road, Pokfulam (Pole 568 — 2h Private Car)
+  { id: "568A", pole: "568", district: "Southern", districtTc: "南區", subDistrict: "Pok Fu Lam", subDistrictTc: "薄扶林", street: "NORTHCOTE CLOSE", streetTc: "羅富國徑", section: "SASSOON ROAD", sectionTc: "沙宣道", lat: 22.268127, lng: 114.130163, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 150 } },
+  { id: "568B", pole: "568", district: "Southern", districtTc: "南區", subDistrict: "Pok Fu Lam", subDistrictTc: "薄扶林", street: "NORTHCOTE CLOSE", streetTc: "羅富國徑", section: "SASSOON ROAD", sectionTc: "沙宣道", lat: 22.268137, lng: 114.130211, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 103 } },
+
+  // Wong Nai Chung Road (Happy Valley Racecourse — 2h & 30m Private Car)
+  { id: "2728B", pole: "2728", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274467, lng: 114.183287, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "V", minsAgo: 4 } },
+  { id: "2729A", pole: "2729", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274418, lng: 114.183312, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 108 } },
+  { id: "2729B", pole: "2729", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274377, lng: 114.183331, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 116 } },
+  { id: "2730A", pole: "2730", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274324, lng: 114.183356, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 28 } },
+  { id: "2730B", pole: "2730", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274283, lng: 114.183375, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 162 } },
+  { id: "2731A", pole: "2731", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274233, lng: 114.183398, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "V", minsAgo: 12 } },
+  { id: "2731B", pole: "2731", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274190, lng: 114.183419, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 85 } },
+  { id: "2732A", pole: "2732", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274141, lng: 114.183444, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 860 } },
+  { id: "2733A", pole: "2733", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274118, lng: 114.183361, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 22 } },
+  { id: "2733B", pole: "2733", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274138, lng: 114.183351, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 7 } },
+
+  // Ventris Road (1h Private Car bays)
+  { id: "2946B", pole: "2946", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "VENTRIS ROAD", streetTc: "雲地利道", section: "PIONEER TOWER", sectionTc: "先導大樓", lat: 22.272078, lng: 114.185179, vt: "A", lpp: 60, op: "D", tu: 15, pu: 4.0, demo: { status: "V", minsAgo: 6 } },
+  { id: "2947B", pole: "2947", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "VENTRIS ROAD", streetTc: "雲地利道", section: "BLUE POOL ROAD", sectionTc: "藍塘道", lat: 22.271705, lng: 114.185193, vt: "A", lpp: 60, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 49 } },
+  { id: "2948A", pole: "2948", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "VENTRIS ROAD", streetTc: "雲地利道", section: "BLUE POOL ROAD", sectionTc: "藍塘道", lat: 22.271653, lng: 114.185201, vt: "A", lpp: 60, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 55 } },
+  { id: "2948B", pole: "2948", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "VENTRIS ROAD", streetTc: "雲地利道", section: "BLUE POOL ROAD", sectionTc: "藍塘道", lat: 22.271611, lng: 114.185207, vt: "A", lpp: 60, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 18 } },
+  { id: "2949A", pole: "2949", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "VENTRIS ROAD", streetTc: "雲地利道", section: "BLUE POOL ROAD", sectionTc: "藍塘道", lat: 22.271545, lng: 114.185216, vt: "A", lpp: 60, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 95 } },
+  { id: "2949B", pole: "2949", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "VENTRIS ROAD", streetTc: "雲地利道", section: "BLUE POOL ROAD", sectionTc: "藍塘道", lat: 22.271500, lng: 114.185221, vt: "A", lpp: 60, op: "D", tu: 15, pu: 4.0, demo: { status: "V", minsAgo: 1 } },
+  { id: "2950A", pole: "2950", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "VENTRIS ROAD", streetTc: "雲地利道", section: "BLUE POOL ROAD", sectionTc: "藍塘道", lat: 22.271441, lng: 114.185229, vt: "A", lpp: 60, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 34 } },
+  { id: "2950B", pole: "2950", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "VENTRIS ROAD", streetTc: "雲地利道", section: "BLUE POOL ROAD", sectionTc: "藍塘道", lat: 22.271392, lng: 114.185234, vt: "A", lpp: 60, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 780 } },
+
+  // Min Fat Street & Yuen Yuen Street (Happy Valley — 30m)
+  { id: "2751A", pole: "2751", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "MIN FAT STREET", streetTc: "綿發街", section: "SING WOO ROAD", sectionTc: "成和道", lat: 22.268900, lng: 114.186357, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "V", minsAgo: 3 } },
+  { id: "2753A", pole: "2753", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "MIN FAT STREET", streetTc: "綿發街", section: "SING WOO ROAD", sectionTc: "成和道", lat: 22.268935, lng: 114.186428, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 25 } },
+  { id: "2754A", pole: "2754", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "MIN FAT STREET", streetTc: "綿發街", section: "SING WOO ROAD", sectionTc: "成和道", lat: 22.268985, lng: 114.186521, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 9 } },
+  { id: "2755A", pole: "2755", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "MIN FAT STREET", streetTc: "綿發街", section: "SING WOO ROAD", sectionTc: "成和道", lat: 22.268863, lng: 114.186413, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 62 } },
+  { id: "2752A", pole: "2752", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "YUEN YUEN STREET", streetTc: "源遠街", section: "SING WOO ROAD", sectionTc: "成和道", lat: 22.269286, lng: 114.186055, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 19 } },
+  { id: "2752B", pole: "2752", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "YUEN YUEN STREET", streetTc: "源遠街", section: "SING WOO ROAD", sectionTc: "成和道", lat: 22.269246, lng: 114.186024, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "V", minsAgo: 8 } },
+
+  // Cheong Ming Street (Happy Valley — 2h)
+  { id: "2758A", pole: "2758", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "CHEONG MING STREET", streetTc: "昌明街", section: "HIP WO LANE", sectionTc: "協和里", lat: 22.268503, lng: 114.186641, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 112 } },
+  { id: "2758B", pole: "2758", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "CHEONG MING STREET", streetTc: "昌明街", section: "HIP WO LANE", sectionTc: "協和里", lat: 22.268480, lng: 114.186599, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 42 } },
+  { id: "2759A", pole: "2759", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "CHEONG MING STREET", streetTc: "昌明街", section: "HIP WO LANE", sectionTc: "協和里", lat: 22.268529, lng: 114.186691, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "V", minsAgo: 14 } },
+  { id: "2760B", pole: "2760", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "CHEONG MING STREET", streetTc: "昌明街", section: "HIP WO LANE", sectionTc: "協和里", lat: 22.268581, lng: 114.186788, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 185 } },
+  { id: "2764A", pole: "2764", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "SHING PING STREET", streetTc: "昇平街", section: "HIP WO LANE", sectionTc: "協和里", lat: 22.268080, lng: 114.186840, vt: "A", lpp: 120, op: "N", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 50, meterStatus: "N" } },
+
+  // Lockhart Road & Jaffe Road (Causeway Bay / Wan Chai — 30m)
+  { id: "1334A", pole: "1334", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Causeway Bay", subDistrictTc: "銅鑼灣", street: "LOCKHART ROAD", streetTc: "駱克道", section: "MARSH ROAD", sectionTc: "馬師道", lat: 22.279616, lng: 114.180349, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "V", minsAgo: 2 } },
+  { id: "1334B", pole: "1334", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Causeway Bay", subDistrictTc: "銅鑼灣", street: "LOCKHART ROAD", streetTc: "駱克道", section: "MARSH ROAD", sectionTc: "馬師道", lat: 22.279632, lng: 114.180389, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 26 } },
+  { id: "1335A", pole: "1335", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Causeway Bay", subDistrictTc: "銅鑼灣", street: "LOCKHART ROAD", streetTc: "駱克道", section: "MARSH ROAD", sectionTc: "馬師道", lat: 22.279656, lng: 114.180451, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 11 } },
+  { id: "1336A", pole: "1336", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Causeway Bay", subDistrictTc: "銅鑼灣", street: "LOCKHART ROAD", streetTc: "駱克道", section: "MARSH ROAD", sectionTc: "馬師道", lat: 22.279694, lng: 114.180558, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 58 } },
+  { id: "1337A", pole: "1337", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Causeway Bay", subDistrictTc: "銅鑼灣", street: "LOCKHART ROAD", streetTc: "駱克道", section: "MARSH ROAD", sectionTc: "馬師道", lat: 22.279573, lng: 114.180250, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 20, meterStatus: "NU" } },
+
+  { id: "2150A", pole: "2150", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Causeway Bay", subDistrictTc: "銅鑼灣", street: "JAFFE ROAD", streetTc: "謝斐道", section: "MARSH ROAD", sectionTc: "馬師道", lat: 22.280042, lng: 114.180018, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 24 } },
+  { id: "2164A", pole: "2164", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Causeway Bay", subDistrictTc: "銅鑼灣", street: "JAFFE ROAD", streetTc: "謝斐道", section: "MARSH ROAD", sectionTc: "馬師道", lat: 22.280184, lng: 114.180244, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "V", minsAgo: 5 } },
+  { id: "2165A", pole: "2165", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Causeway Bay", subDistrictTc: "銅鑼灣", street: "JAFFE ROAD", streetTc: "謝斐道", section: "MARSH ROAD", sectionTc: "馬師道", lat: 22.280223, lng: 114.180353, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 14 } },
+  { id: "2166A", pole: "2166", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Causeway Bay", subDistrictTc: "銅鑼灣", street: "JAFFE ROAD", streetTc: "謝斐道", section: "MARSH ROAD", sectionTc: "馬師道", lat: 22.280261, lng: 114.180456, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 760 } },
+
+  // Bowrington Road (Wan Chai — 30m)
+  { id: "191A", pole: "191", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Wan Chai", subDistrictTc: "灣仔", street: "BOWRINGTON ROAD", streetTc: "寶靈頓道", section: "SHARP STREET WEST", sectionTc: "霎西街", lat: 22.277402, lng: 114.180625, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 21 } },
+  { id: "191B", pole: "191", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Wan Chai", subDistrictTc: "灣仔", street: "BOWRINGTON ROAD", streetTc: "寶靈頓道", section: "SHARP STREET WEST", sectionTc: "霎西街", lat: 22.277444, lng: 114.180627, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "V", minsAgo: 10 } },
+  { id: "192A", pole: "192", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Wan Chai", subDistrictTc: "灣仔", street: "BOWRINGTON ROAD", streetTc: "寶靈頓道", section: "SHARP STREET WEST", sectionTc: "霎西街", lat: 22.277501, lng: 114.180629, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 6 } },
+  { id: "192B", pole: "192", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Wan Chai", subDistrictTc: "灣仔", street: "BOWRINGTON ROAD", streetTc: "寶靈頓道", section: "SHARP STREET WEST", sectionTc: "霎西街", lat: 22.277547, lng: 114.180632, vt: "A", lpp: 30, op: "N", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 35 } },
+
+  // Caroline Hill Road (Goods Vehicles) & Gloucester Road (Coach)
+  { id: "899B", pole: "899", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Causeway Bay", subDistrictTc: "銅鑼灣", street: "CAROLINE HILL ROAD", streetTc: "加路連山道", section: "EASTERN HOSPITAL ROAD", sectionTc: "東院道", lat: 22.274773, lng: 114.188080, vt: "G", lpp: 120, op: "3B", tu: 15, pu: 2.0, demo: { status: "V", minsAgo: 9 } },
+  { id: "908B", pole: "908", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Causeway Bay", subDistrictTc: "銅鑼灣", street: "CAROLINE HILL ROAD", streetTc: "加路連山道", section: "COTTON PATH", sectionTc: "棉花路", lat: 22.275774, lng: 114.188529, vt: "G", lpp: 120, op: "3B", tu: 15, pu: 2.0, demo: { status: "O", minsAgo: 104 } },
+  { id: "909A", pole: "909", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Causeway Bay", subDistrictTc: "銅鑼灣", street: "CAROLINE HILL ROAD", streetTc: "加路連山道", section: "COTTON PATH", sectionTc: "棉花路", lat: 22.275876, lng: 114.188496, vt: "G", lpp: 120, op: "3B", tu: 15, pu: 2.0, demo: { status: "O", minsAgo: 32 } },
+  { id: "909B", pole: "909", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Causeway Bay", subDistrictTc: "銅鑼灣", street: "CAROLINE HILL ROAD", streetTc: "加路連山道", section: "COTTON PATH", sectionTc: "棉花路", lat: 22.275959, lng: 114.188454, vt: "G", lpp: 120, op: "3B", tu: 15, pu: 2.0, demo: { status: "O", minsAgo: 155 } },
+  { id: "2400B", pole: "2400", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Causeway Bay", subDistrictTc: "銅鑼灣", street: "GLOUCESTER ROAD", streetTc: "告士打道", section: "MARSH ROAD", sectionTc: "馬師道", lat: 22.280618, lng: 114.180020, vt: "C", lpp: 30, op: "4J", tu: 15, pu: 2.0, demo: { status: "V", minsAgo: 15 } },
+];
+
+export function buildDemoBays(nowMs) {
+  return REAL_HK_BAYS.map((b) => ({
+    id: b.id,
+    pole: b.pole,
+    district: b.district,
+    districtTc: b.districtTc,
+    subDistrict: b.subDistrict,
+    subDistrictTc: b.subDistrictTc,
+    street: b.street,
+    streetTc: b.streetTc,
+    section: b.section,
+    sectionTc: b.sectionTc,
+    lat: b.lat,
+    lng: b.lng,
+    vt: b.vt,
+    lpp: b.lpp,
+    op: b.op,
+    tu: b.tu,
+    pu: b.pu,
+    meterStatus: b.demo.meterStatus || "N",
+    status: b.demo.status,
+    changedTs: nowMs - b.demo.minsAgo * 60000,
+  }));
+}

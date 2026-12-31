@@ -1,0 +1,10 @@
+{
+  "name": "parking_easy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Parking Easy — High-speed Hong Kong smart parking meter monitor powered by DATA.GOV.HK",
+  "scripts": {
+    "test": "node tests/self-test.mjs"
+  }
+}

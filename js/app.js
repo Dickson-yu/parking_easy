@@ -1,0 +1,973 @@
+import {
+  OPERATING_SCHEDULES,
+  SpatialBayIndex,
+  PixelCollisionHash,
+  aggregateGroups,
+  buildDemoBays,
+  classifyBay,
+  formatDuration,
+  formatRate,
+  formatTitleCase,
+  getHktParts,
+  mergeSpaceAndOccupancy,
+  pad2,
+  parseOccupancyCsv,
+  parseSpacesCsv,
+} from "./engine.js";
+
+/* ============================================================================
+   1. CONSTANTS & SAFE STORAGE + INDEXEDDB PERSISTENT CACHE
+   ============================================================================ */
+const DIRECT_SPACE_URL =
+  "https://resource.data.one.gov.hk/td/psiparkingspaces/spaceinfo/parkingspaces.csv";
+const DIRECT_OCC_URL =
+  "https://resource.data.one.gov.hk/td/psiparkingspaces/occupancystatus/occupancystatus.csv";
+
+const SPACE_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const OCC_CACHE_TTL_MS = 50 * 1000; // 50s (< 60s poll interval to eliminate TTL drift!)
+const STREET_ZOOM_THRESHOLD = 17;
+const DISTRICT_ZOOM_THRESHOLD = 15;
+const MAX_BAY_MARKERS = 260;
+const MAX_GROUP_MARKERS = 85;
+const IDB_NAME = "parking_easy_cache_v1";
+const IDB_STORE = "kv";
+
+function safeGetStorage(key, fallback) {
+  try {
+    const v = window.localStorage.getItem(key);
+    return v !== null ? v : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function safeSetStorage(key, val) {
+  try {
+    window.localStorage.setItem(key, val);
+  } catch {
+    /* ignore */
+  }
+}
+
+function openIdb() {
+  return new Promise((resolve) => {
+    if (!("indexedDB" in window)) return resolve(null);
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbGet(key) {
+  const db = await openIdb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readonly");
+      const req = tx.objectStore(IDB_STORE).get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbSet(key, val) {
+  const db = await openIdb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).put(val, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+/* ============================================================================
+   2. APP STATE
+   ============================================================================ */
+const state = {
+  demoMode: false,
+  proxyUrl: safeGetStorage("parking_easy_proxy_url", safeGetStorage("hk_meter_proxy_url", "")),
+  netlifyApiStatus: "unknown", // "unknown" | "available" | "unavailable"
+  directSpaceCache: null,
+  directSpaceExpiresAt: 0,
+  directOccMap: null,
+  directOccExpiresAt: 0,
+  displayMode: "time", // "time" | "elapsed"
+  waitWindow: 20,
+  vehicleType: "A",
+  lppFilter: "ALL",
+  freePrimeOnly: false,
+  index: new SpatialBayIndex(),
+  selectedBayId: null,
+  lastUpdatedMs: 0,
+  fetchTimer: null,
+  abortCtrl: null,
+  renderRaf: 0,
+  isFetching: false,
+};
+
+/* ============================================================================
+   3. LEAFLET MAP + TILE LAYER WITH FALLBACK
+   ============================================================================ */
+const map = L.map("map", {
+  center: [22.2736, 114.1842], // Happy Valley / Causeway Bay dense hub (47 demo bays + rich live area)
+  zoom: 17,
+  minZoom: 12,
+  maxZoom: 20,
+  zoomControl: false,
+  preferCanvas: true,
+});
+
+function addEsriPositronLayer() {
+  return L.tileLayer(
+    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+    {
+      maxNativeZoom: 18,
+      maxZoom: 20,
+      className: "positron-styled-tiles",
+      attribution: "&copy; Esri · DATA.GOV.HK",
+    }
+  ).addTo(map);
+}
+
+const isHostedOrigin =
+  window.location.protocol === "https:" &&
+  window.location.hostname &&
+  window.location.hostname !== "localhost" &&
+  !window.location.hostname.includes("googleusercontent");
+
+if (isHostedOrigin) {
+  const cartoHost = ["basemaps", "cartocdn", "com"].join(".");
+  const positronLayer = L.tileLayer(
+    `https://{s}.${cartoHost}/light_all/{z}/{x}/{y}{r}.png`,
+    {
+      subdomains: "abcd",
+      maxZoom: 20,
+      attribution: "&copy; OpenStreetMap &copy; CARTO · DATA.GOV.HK",
+    }
+  ).addTo(map);
+  let fallbackActivated = false;
+  let tileErrorCount = 0;
+  positronLayer.on("tileerror", () => {
+    tileErrorCount++;
+    if (!fallbackActivated && tileErrorCount >= 3) {
+      fallbackActivated = true;
+      map.removeLayer(positronLayer);
+      addEsriPositronLayer();
+    }
+  });
+} else {
+  addEsriPositronLayer();
+}
+
+const markerLayer = L.layerGroup().addTo(map);
+let userGpsMarker = null;
+
+// Keyed marker pools for 60fps in-place DOM diffing (no tear-down on slider drag!)
+let activeRenderMode = null; // "bay" | "street" | "district"
+const bayMarkerPool = new Map(); // bayId -> { marker, tier, pillText, dx, dy, selected }
+const groupMarkerPool = new Map(); // groupKey -> { marker, sig }
+
+/* ============================================================================
+   4. DATA LOADING PIPELINE (CUSTOM PROXY -> NETLIFY /api/bays -> DIRECT -> DEMO)
+   ============================================================================ */
+async function fetchFromProxy(baseUrl, signal) {
+  const bounds = map.getBounds().pad(0.25);
+  const params = new URLSearchParams({
+    minLat: bounds.getSouth().toFixed(5),
+    maxLat: bounds.getNorth().toFixed(5),
+    minLng: bounds.getWest().toFixed(5),
+    maxLng: bounds.getEast().toFixed(5),
+  });
+  if (state.vehicleType !== "ALL") {
+    params.set("vehicleType", state.vehicleType);
+  }
+  const base = baseUrl.replace(/\/+$/, "");
+  const endpoint = `${base}/api/bays?${params.toString()}`;
+  const resp = await fetch(endpoint, { signal });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const ct = resp.headers.get("content-type") || "";
+  if (!ct.includes("application/json")) throw new Error("Non-JSON API response");
+  const data = await resp.json();
+  if (!Array.isArray(data.bays)) throw new Error("Malformed API payload");
+  return data;
+}
+
+async function fetchDirectLiveData(signal, forceOccRefresh = false) {
+  const now = Date.now();
+  const tasks = [];
+  let spacesChanged = false;
+
+  // 1. Hydrate static spaces from IndexedDB for instant <15ms startup
+  if (!state.directSpaceCache) {
+    const cached = await idbGet("spaces_v2");
+    if (cached && Array.isArray(cached.data) && cached.expiresAt > now) {
+      state.directSpaceCache = cached.data;
+      state.directSpaceExpiresAt = cached.expiresAt;
+      spacesChanged = true;
+    }
+  }
+
+  // 2. Fetch static spaces CSV only if absent or expired
+  if (!state.directSpaceCache || now >= state.directSpaceExpiresAt) {
+    tasks.push(
+      fetch(DIRECT_SPACE_URL, { signal })
+        .then((r) => {
+          if (!r.ok) throw new Error(`Space CSV HTTP ${r.status}`);
+          return r.text();
+        })
+        .then((text) => {
+          const parsed = parseSpacesCsv(text);
+          const expiresAt = Date.now() + SPACE_CACHE_TTL_MS;
+          state.directSpaceCache = parsed;
+          state.directSpaceExpiresAt = expiresAt;
+          spacesChanged = true;
+          idbSet("spaces_v2", { data: parsed, expiresAt });
+        })
+    );
+  }
+
+  // 3. Fetch live occupancy CSV when forced or expired (50s TTL prevents 60s drift!)
+  if (forceOccRefresh || !state.directOccMap || now >= state.directOccExpiresAt) {
+    const bust = forceOccRefresh ? `?_t=${Math.floor(now / 15000)}` : "";
+    tasks.push(
+      fetch(DIRECT_OCC_URL + bust, { signal, cache: "no-cache" })
+        .then((r) => {
+          if (!r.ok) throw new Error(`Occupancy CSV HTTP ${r.status}`);
+          return r.text();
+        })
+        .then((text) => {
+          state.directOccMap = parseOccupancyCsv(text);
+          state.directOccExpiresAt = Date.now() + OCC_CACHE_TTL_MS;
+        })
+    );
+  }
+
+  if (tasks.length > 0) {
+    await Promise.all(tasks);
+  }
+
+  // Rebuild spatial index ONLY when space geometry changes; otherwise patch occupancy in-place!
+  if (spacesChanged || state.index.bays.length !== state.directSpaceCache.length) {
+    const merged = mergeSpaceAndOccupancy(state.directSpaceCache, state.directOccMap);
+    state.index.rebuild(merged);
+  } else if (state.directOccMap) {
+    state.index.applyOccupancyMap(state.directOccMap);
+  }
+}
+
+function setRefreshingUi(active) {
+  state.isFetching = active;
+  const btn = document.getElementById("refreshBtn");
+  if (btn) btn.classList.toggle("spinning", active);
+}
+
+async function loadData(forceRefresh = false) {
+  const nowMs = Date.now();
+
+  if (state.demoMode) {
+    state.index.rebuild(buildDemoBays(nowMs));
+    state.lastUpdatedMs = nowMs;
+    updateStatusHeader("Demo · Happy Valley & Pole 568", true);
+    scheduleRender();
+    return;
+  }
+
+  if (state.abortCtrl) state.abortCtrl.abort();
+  state.abortCtrl = new AbortController();
+  const { signal } = state.abortCtrl;
+  setRefreshingUi(true);
+
+  try {
+    // Priority 1: User-configured custom proxy URL
+    if (state.proxyUrl) {
+      updateStatusHeader("Syncing Proxy…", false);
+      const data = await fetchFromProxy(state.proxyUrl, signal);
+      state.index.rebuild(data.bays);
+      state.lastUpdatedMs = Date.now();
+      updateStatusHeader(`Live Proxy · ${data.bays.length} bays`, false);
+      scheduleRender();
+      return;
+    }
+
+    // Priority 2: Built-in Netlify Edge/Serverless Function (/api/bays) on hosted HTTPS origins
+    const canTryNetlifyApi =
+      window.location.protocol === "https:" &&
+      window.location.hostname !== "localhost" &&
+      window.location.hostname !== "127.0.0.1" &&
+      state.netlifyApiStatus !== "unavailable";
+
+    if (canTryNetlifyApi) {
+      try {
+        updateStatusHeader("Syncing Edge Live…", false);
+        const data = await fetchFromProxy(window.location.origin, signal);
+        state.netlifyApiStatus = "available";
+        state.index.rebuild(data.bays);
+        state.lastUpdatedMs = Date.now();
+        updateStatusHeader(`Live Edge · ${data.bays.length} bays`, false);
+        scheduleRender();
+        return;
+      } catch (apiErr) {
+        if (apiErr && apiErr.name === "AbortError") return;
+        // Mark unavailable on 404/non-JSON (e.g. local python static server) so we don't retry every pan
+        state.netlifyApiStatus = "unavailable";
+      }
+    }
+
+    // Priority 3: Direct Live DATA.GOV.HK CSV (with IndexedDB 24h space cache)
+    updateStatusHeader(state.directSpaceCache ? "Refreshing Live…" : "Loading HK Meters…", false);
+    await fetchDirectLiveData(signal, forceRefresh);
+    state.lastUpdatedMs = Date.now();
+    updateStatusHeader(`Live · ${state.index.bays.length.toLocaleString()} HK bays`, false);
+    scheduleRender();
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    // Priority 4: Graceful Demo Fallback
+    state.demoMode = true;
+    syncDemoButton();
+    state.index.rebuild(buildDemoBays(Date.now()));
+    state.lastUpdatedMs = Date.now();
+    updateStatusHeader("Offline · Demo Mode", true);
+    scheduleRender();
+    showToast("Live feed unavailable here — switched to Demo Mode");
+  } finally {
+    setRefreshingUi(false);
+  }
+}
+
+function scheduleLiveReload() {
+  const usesViewportProxy =
+    !state.demoMode && (Boolean(state.proxyUrl) || state.netlifyApiStatus === "available");
+  if (!usesViewportProxy) {
+    scheduleRender();
+    return;
+  }
+  clearTimeout(state.fetchTimer);
+  state.fetchTimer = setTimeout(() => loadData(false), 260);
+}
+
+/* ============================================================================
+   5. RAF-COALESCED, KEYED-DIFFING RENDERER
+   ============================================================================ */
+function scheduleRender() {
+  if (state.renderRaf) return;
+  state.renderRaf = requestAnimationFrame(() => {
+    state.renderRaf = 0;
+    renderMap();
+  });
+}
+
+function clearMarkerPools() {
+  markerLayer.clearLayers();
+  bayMarkerPool.clear();
+  groupMarkerPool.clear();
+}
+
+function renderMap() {
+  const nowMs = Date.now();
+  const hktNow = getHktParts(nowMs);
+  const zoom = map.getZoom();
+  const bounds = map.getBounds().pad(0.12);
+
+  // O(k) Spatial Grid Viewport Query (instead of O(18,000) full scan!)
+  const candidates = state.index.queryBBox(
+    bounds.getSouth(),
+    bounds.getNorth(),
+    bounds.getWest(),
+    bounds.getEast(),
+    state.vehicleType,
+    state.lppFilter
+  );
+
+  // If Demo Mode is panned far away from demo bays, fallback KPIs to all filtered bays
+  let sourceBays = candidates;
+  if (sourceBays.length === 0 && state.demoMode && state.index.bays.length > 0) {
+    sourceBays = state.index.bays.filter(
+      (b) =>
+        (state.vehicleType === "ALL" || b.vt === state.vehicleType) &&
+        (state.lppFilter === "ALL" || String(b.lpp) === state.lppFilter)
+    );
+  }
+
+  const opts = {
+    hktNow,
+    displayMode: state.displayMode,
+    waitWindow: state.waitWindow,
+  };
+
+  let cFree = 0;
+  let cPrime = 0;
+  let cFresh = 0;
+  let cTopup = 0;
+  const classified = [];
+
+  for (let i = 0, len = sourceBays.length; i < len; i++) {
+    const bay = sourceBays[i];
+    const cls = classifyBay(bay, nowMs, opts);
+    if (state.freePrimeOnly && cls.tier !== "free" && cls.tier !== "prime") continue;
+
+    if (cls.tier === "free") cFree++;
+    else if (cls.tier === "prime") cPrime++;
+    else if (cls.tier === "fresh") cFresh++;
+    else if (cls.tier === "topup") cTopup++;
+
+    classified.push({ bay, cls });
+  }
+
+  document.getElementById("cntFree").textContent = String(cFree);
+  document.getElementById("cntPrime").textContent = String(cPrime);
+  document.getElementById("cntFresh").textContent = String(cFresh);
+  document.getElementById("cntTopup").textContent = String(cTopup);
+
+  const mode =
+    zoom >= STREET_ZOOM_THRESHOLD
+      ? "bay"
+      : zoom >= DISTRICT_ZOOM_THRESHOLD
+      ? "street"
+      : "district";
+
+  const modeLabel = mode === "bay" ? "Bay View" : mode === "street" ? "Street View" : "District View";
+  document.getElementById("zoomModeHint").textContent = `${modeLabel} · Z${zoom}`;
+
+  if (mode !== activeRenderMode) {
+    clearMarkerPools();
+    activeRenderMode = mode;
+  }
+
+  if (mode === "bay") {
+    // Only render bays actually inside the padded viewport
+    const visibleClassified = candidates.length > 0 ? classified : [];
+    renderBayPillsDiffed(visibleClassified);
+  } else {
+    renderGroupSummariesDiffed(classified, mode);
+  }
+
+  // Keep open bottom sheet freshly synchronized
+  if (state.selectedBayId) {
+    const selectedBay = state.index.byId.get(state.selectedBayId.toUpperCase());
+    if (selectedBay) {
+      populateDetailSheet(selectedBay, classifyBay(selectedBay, nowMs, opts));
+    }
+  }
+}
+
+const TIER_PRIORITY = {
+  free: 450,
+  prime: 380,
+  nopark: 260,
+  fresh: 200,
+  topup: 140,
+  offhours: 110,
+  unknown: 90,
+};
+
+function renderBayPillsDiffed(items) {
+  // Prioritize Free, Prime, and Selected bay for exact coordinates
+  const selectedId = state.selectedBayId;
+  items.sort((a, b) => {
+    if (a.bay.id === selectedId) return -1;
+    if (b.bay.id === selectedId) return 1;
+    return (TIER_PRIORITY[b.cls.tier] || 0) - (TIER_PRIORITY[a.cls.tier] || 0);
+  });
+
+  const collider = new PixelCollisionHash(44, 23);
+  const nextIds = new Set();
+  let renderedCount = 0;
+
+  for (let i = 0, len = items.length; i < len; i++) {
+    const { bay, cls } = items[i];
+    const isSelected = bay.id === selectedId;
+    if (renderedCount >= MAX_BAY_MARKERS && !isSelected) break;
+
+    const pt = map.latLngToLayerPoint([bay.lat, bay.lng]);
+    const isHighPriority = isSelected || cls.tier === "free" || cls.tier === "prime";
+    const placement = collider.place(pt.x, pt.y, isHighPriority);
+    if (!placement.placed) continue;
+
+    renderedCount++;
+    nextIds.add(bay.id);
+
+    const zIndex = isSelected ? 900 : TIER_PRIORITY[cls.tier] || 100;
+    const existing = bayMarkerPool.get(bay.id);
+
+    if (existing) {
+      // Update DOM in-place ONLY if visual state changed!
+      const el = existing.marker.getElement();
+      const pill = el ? el.firstElementChild : null;
+      if (
+        pill &&
+        (existing.tier !== cls.tier ||
+          existing.pillText !== cls.pillText ||
+          existing.dx !== placement.dx ||
+          existing.dy !== placement.dy ||
+          existing.selected !== isSelected)
+      ) {
+        pill.className = `bay-pill status-${cls.tier}${isSelected ? " selected" : ""}`;
+        pill.textContent = cls.pillText;
+        pill.style.marginLeft = `${placement.dx}px`;
+        pill.style.marginTop = `${placement.dy}px`;
+        existing.marker.setZIndexOffset(zIndex);
+        existing.tier = cls.tier;
+        existing.pillText = cls.pillText;
+        existing.dx = placement.dx;
+        existing.dy = placement.dy;
+        existing.selected = isSelected;
+      }
+      // Update click closure reference to freshest bay/cls
+      existing.bay = bay;
+      existing.cls = cls;
+    } else {
+      const icon = L.divIcon({
+        className: "bay-marker-wrap",
+        html: `<div class="bay-pill status-${cls.tier}${isSelected ? " selected" : ""}" style="margin-left:${placement.dx}px;margin-top:${placement.dy}px">${escapeHtml(cls.pillText)}</div>`,
+        iconSize: [0, 0],
+        iconAnchor: [0, 0],
+      });
+
+      const marker = L.marker([bay.lat, bay.lng], {
+        icon,
+        zIndexOffset: zIndex,
+      });
+
+      const entry = {
+        marker,
+        bay,
+        cls,
+        tier: cls.tier,
+        pillText: cls.pillText,
+        dx: placement.dx,
+        dy: placement.dy,
+        selected: isSelected,
+      };
+      marker.on("click", () => openDetailSheet(entry.bay, entry.cls));
+      marker.addTo(markerLayer);
+      bayMarkerPool.set(bay.id, entry);
+    }
+  }
+
+  // Remove markers that exited viewport or filter
+  for (const [id, entry] of bayMarkerPool) {
+    if (!nextIds.has(id)) {
+      markerLayer.removeLayer(entry.marker);
+      bayMarkerPool.delete(id);
+    }
+  }
+}
+
+function renderGroupSummariesDiffed(classifiedItems, mode) {
+  const groups = aggregateGroups(classifiedItems, mode);
+  const collider = new PixelCollisionHash(118, 30);
+  const nextKeys = new Set();
+  let rendered = 0;
+
+  for (let i = 0, len = groups.length; i < len; i++) {
+    if (rendered >= MAX_GROUP_MARKERS) break;
+    const g = groups[i];
+    const pt = map.latLngToLayerPoint([g.lat, g.lng]);
+    if (collider.collides(pt.x, pt.y)) continue;
+    collider.insert(pt.x, pt.y);
+
+    rendered++;
+    nextKeys.add(g.key);
+
+    const sig = `${g.free}|${g.prime}|${g.count}|${g.lat.toFixed(5)}|${g.lng.toFixed(5)}`;
+    const existing = groupMarkerPool.get(g.key);
+    if (existing && existing.sig === sig) {
+      existing.group = g;
+      continue;
+    }
+
+    if (existing) {
+      markerLayer.removeLayer(existing.marker);
+    }
+
+    const name = g.nameTc || formatTitleCase(g.name);
+    let badges = "";
+    if (g.free > 0) badges += `<span class="st-badge free">${g.free} Free</span>`;
+    if (g.prime > 0) badges += `<span class="st-badge prime">${g.prime} Prime</span>`;
+    if (!badges) badges = `<span class="st-badge muted">${g.count} bays</span>`;
+
+    const cls = g.free > 0 ? "has-free" : g.prime > 0 ? "has-prime" : "";
+    const icon = L.divIcon({
+      className: "bay-marker-wrap",
+      html: `<div class="street-pill ${cls}"><span class="st-name">${escapeHtml(name)}</span>${badges}</div>`,
+      iconSize: [0, 0],
+      iconAnchor: [0, 0],
+    });
+
+    const marker = L.marker([g.lat, g.lng], {
+      icon,
+      zIndexOffset: g.free > 0 ? 400 : g.prime > 0 ? 300 : 150,
+    });
+
+    const entry = { marker, sig, group: g };
+    marker.on("click", () => {
+      const target = entry.group;
+      const targetMaxZoom = mode === "district" ? 16 : 18;
+      map.fitBounds(
+        [
+          [target.minLat, target.minLng],
+          [target.maxLat, target.maxLng],
+        ],
+        { padding: [50, 50], maxZoom: targetMaxZoom, animate: true }
+      );
+    });
+    marker.addTo(markerLayer);
+    groupMarkerPool.set(g.key, entry);
+  }
+
+  for (const [key, entry] of groupMarkerPool) {
+    if (!nextKeys.has(key)) {
+      markerLayer.removeLayer(entry.marker);
+      groupMarkerPool.delete(key);
+    }
+  }
+}
+
+/* ============================================================================
+   6. DETAIL SHEET, MODAL, SEARCH & UI HELPERS
+   ============================================================================ */
+const backdrop = document.getElementById("backdrop");
+const detailSheet = document.getElementById("detailSheet");
+const settingsModal = document.getElementById("settingsModal");
+
+function openDetailSheet(bay, cls) {
+  settingsModal.classList.remove("open");
+  state.selectedBayId = bay.id;
+  populateDetailSheet(bay, cls);
+  backdrop.classList.add("open");
+  detailSheet.classList.add("open");
+  detailSheet.setAttribute("aria-hidden", "false");
+  scheduleRender();
+}
+
+function populateDetailSheet(bay, cls) {
+  const tag = document.getElementById("sheetStatusTag");
+  tag.className = "status-tag " + cls.tier;
+  tag.textContent = cls.statusLabel;
+
+  document.getElementById("sheetTitle").textContent = formatTitleCase(bay.street);
+  const vtNames = { A: "Private Car", G: "Goods", C: "Coach" };
+  const sec = bay.sectionTc || formatTitleCase(bay.section);
+  document.getElementById("sheetSub").textContent = `${bay.streetTc ? bay.streetTc + " · " : ""}${sec ? sec + " · " : ""}Bay ${bay.id} (${vtNames[bay.vt] || bay.vt})`;
+
+  document.getElementById("sheetArrival").textContent = cls.arrivalHkt;
+  document.getElementById("sheetElapsed").textContent =
+    cls.elapsedMin !== null
+      ? bay.status === "V"
+        ? `Free ${formatDuration(cls.elapsedMin)}`
+        : formatDuration(cls.elapsedMin)
+      : "—";
+
+  document.getElementById("sheetRate").textContent = formatRate(bay.lpp, bay.pu, bay.tu);
+
+  const sched = OPERATING_SCHEDULES[bay.op];
+  document.getElementById("sheetHours").textContent = sched ? sched.label : `Period ${bay.op}`;
+
+  document.getElementById("sheetNavLink").href =
+    `https://www.google.com/maps/search/?api=1&query=${bay.lat},${bay.lng}`;
+}
+
+function closeOverlays() {
+  const hadSelection = state.selectedBayId !== null;
+  state.selectedBayId = null;
+  backdrop.classList.remove("open");
+  detailSheet.classList.remove("open");
+  detailSheet.setAttribute("aria-hidden", "true");
+  settingsModal.classList.remove("open");
+  if (hadSelection) scheduleRender();
+}
+
+function openSettingsModal() {
+  detailSheet.classList.remove("open");
+  detailSheet.setAttribute("aria-hidden", "true");
+  state.selectedBayId = null;
+  document.getElementById("proxyUrlInput").value = state.proxyUrl;
+  backdrop.classList.add("open");
+  settingsModal.classList.add("open");
+}
+
+let toastTimer = null;
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+function updateStatusHeader(text, isDemo) {
+  document.getElementById("statusLabel").textContent = text;
+  document.getElementById("statusDot").classList.toggle("demo", isDemo);
+}
+
+function updateClock() {
+  const p = getHktParts(Date.now());
+  document.getElementById("hktClock").textContent = `· ${pad2(p.hour)}:${pad2(p.minute)} HKT`;
+  document.getElementById("phBadge").classList.toggle("show", p.isHoliday);
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function syncDemoButton() {
+  const btn = document.getElementById("toggleDemoBtn");
+  btn.textContent = state.demoMode ? "Demo" : "Live";
+  btn.classList.toggle("demo-on", state.demoMode);
+  btn.classList.toggle("active", !state.demoMode);
+}
+
+function ensureBayVisibleInFilters(bay) {
+  const relaxed = [];
+  if (state.vehicleType !== "ALL" && bay.vt !== state.vehicleType) {
+    state.vehicleType = "ALL";
+    document.getElementById("vehicleSelect").value = "ALL";
+    relaxed.push("All Vehicles");
+  }
+  if (state.lppFilter !== "ALL" && String(bay.lpp) !== state.lppFilter) {
+    state.lppFilter = "ALL";
+    document.querySelectorAll(".lpp-chip").forEach((b) => {
+      b.classList.toggle("active", b.dataset.lpp === "ALL");
+    });
+    relaxed.push("All durations");
+  }
+  if (state.freePrimeOnly) {
+    const cls = classifyBay(bay, Date.now(), {
+      displayMode: state.displayMode,
+      waitWindow: state.waitWindow,
+    });
+    if (cls.tier !== "free" && cls.tier !== "prime") {
+      state.freePrimeOnly = false;
+      document.getElementById("freePrimeBtn").classList.remove("active");
+      relaxed.push("All statuses");
+    }
+  }
+  if (relaxed.length > 0) {
+    showToast(`Filters widened (${relaxed.join(", ")}) to show Bay ${bay.id}`);
+  }
+}
+
+function jumpToQuery(rawQuery) {
+  const q = (rawQuery || "").trim();
+  if (!q) return;
+  const result = state.index.search(q);
+  if (!result) {
+    showToast(`"${q}" not found in current dataset`);
+    return;
+  }
+  const match = result.bay;
+  ensureBayVisibleInFilters(match);
+  map.setView([match.lat, match.lng], result.type === "street" ? 18 : 19, { animate: true });
+  const cls = classifyBay(match, Date.now(), {
+    displayMode: state.displayMode,
+    waitWindow: state.waitWindow,
+  });
+  openDetailSheet(match, cls);
+}
+
+/* ============================================================================
+   7. EVENT LISTENERS & LIFECYCLE
+   ============================================================================ */
+document.getElementById("toggleDisplayBtn").addEventListener("click", (e) => {
+  state.displayMode = state.displayMode === "time" ? "elapsed" : "time";
+  e.currentTarget.textContent = state.displayMode === "time" ? "HH:MM" : "1h 45m";
+  e.currentTarget.classList.toggle("active", state.displayMode === "elapsed");
+  scheduleRender();
+});
+
+document.getElementById("toggleDemoBtn").addEventListener("click", () => {
+  state.demoMode = !state.demoMode;
+  syncDemoButton();
+  loadData(true);
+});
+
+document.getElementById("refreshBtn").addEventListener("click", () => {
+  if (state.isFetching) return;
+  loadData(true);
+  showToast(state.demoMode ? "Refreshed demo timers" : "Syncing latest DATA.GOV.HK occupancy…");
+});
+
+document.getElementById("baySearchForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  jumpToQuery(document.getElementById("baySearchInput").value);
+});
+
+document.getElementById("jumpHvBtn").addEventListener("click", () => {
+  closeOverlays();
+  map.setView([22.2736, 114.1842], 17, { animate: true });
+  showToast("Centered on Happy Valley / Causeway Bay");
+});
+
+document.getElementById("jump568Btn").addEventListener("click", () => {
+  map.setView([22.268132, 114.130187], 19, { animate: true });
+  const b568 = state.index.byId.get("568A") || state.index.byId.get("568B");
+  if (b568) {
+    ensureBayVisibleInFilters(b568);
+    openDetailSheet(
+      b568,
+      classifyBay(b568, Date.now(), {
+        displayMode: state.displayMode,
+        waitWindow: state.waitWindow,
+      })
+    );
+  } else {
+    showToast("Centered on Pole 568 (Northcote Close)");
+  }
+});
+
+document.getElementById("settingsBtn").addEventListener("click", openSettingsModal);
+document.getElementById("cancelModalBtn").addEventListener("click", closeOverlays);
+document.getElementById("closeSheetBtn").addEventListener("click", closeOverlays);
+backdrop.addEventListener("click", closeOverlays);
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    closeOverlays();
+  } else if (e.key === "/" && document.activeElement?.tagName !== "INPUT") {
+    e.preventDefault();
+    document.getElementById("baySearchInput").focus();
+  }
+});
+
+document.getElementById("saveProxyBtn").addEventListener("click", () => {
+  const raw = document.getElementById("proxyUrlInput").value.trim();
+  if (raw && !/^https?:\/\//i.test(raw)) {
+    showToast("URL must start with https://");
+    return;
+  }
+  state.proxyUrl = raw;
+  state.netlifyApiStatus = "unknown";
+  safeSetStorage("parking_easy_proxy_url", raw);
+  closeOverlays();
+  state.demoMode = false;
+  syncDemoButton();
+  loadData(true);
+});
+
+document.getElementById("vehicleSelect").addEventListener("change", (e) => {
+  state.vehicleType = e.target.value;
+  if (state.demoMode) {
+    scheduleRender();
+    if (state.vehicleType === "G") {
+      map.setView([22.2755, 114.1883], 17, { animate: true });
+    } else if (state.vehicleType === "C") {
+      map.setView([22.2806, 114.1800], 17, { animate: true });
+    }
+  } else if (state.proxyUrl || state.netlifyApiStatus === "available") {
+    loadData(false);
+  } else {
+    scheduleRender();
+  }
+});
+
+document.querySelectorAll(".lpp-chip").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".lpp-chip").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.lppFilter = btn.dataset.lpp;
+    scheduleRender();
+  });
+});
+
+document.getElementById("freePrimeBtn").addEventListener("click", (e) => {
+  state.freePrimeOnly = !state.freePrimeOnly;
+  e.currentTarget.classList.toggle("active", state.freePrimeOnly);
+  scheduleRender();
+});
+
+document.getElementById("waitSlider").addEventListener("input", (e) => {
+  state.waitWindow = parseInt(e.target.value, 10);
+  document.getElementById("waitReadout").textContent = `≤ ${state.waitWindow}m before limit`;
+  scheduleRender();
+});
+
+document.getElementById("zoomInBtn").addEventListener("click", () => map.zoomIn());
+document.getElementById("zoomOutBtn").addEventListener("click", () => map.zoomOut());
+
+document.getElementById("locateBtn").addEventListener("click", (e) => {
+  const btn = e.currentTarget;
+  if (!navigator.geolocation) {
+    showToast("GPS not supported on this browser");
+    return;
+  }
+  btn.classList.add("locating");
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      btn.classList.remove("locating");
+      const { latitude, longitude } = pos.coords;
+      if (userGpsMarker) map.removeLayer(userGpsMarker);
+      userGpsMarker = L.marker([latitude, longitude], {
+        icon: L.divIcon({
+          className: "bay-marker-wrap",
+          html: '<div class="gps-dot"></div>',
+          iconSize: [14, 14],
+          iconAnchor: [7, 7],
+        }),
+        interactive: false,
+      }).addTo(map);
+      map.setView([latitude, longitude], 17, { animate: true });
+      showToast("Centered on your GPS location");
+    },
+    () => {
+      btn.classList.remove("locating");
+      map.setView([22.2736, 114.1842], 17, { animate: true });
+      showToast("Location unavailable — centered on Happy Valley");
+    },
+    { enableHighAccuracy: true, timeout: 8000 }
+  );
+});
+
+map.on("moveend zoomend", scheduleLiveReload);
+
+// Battery-friendly visibility-aware polling (fixed 60s forceRefresh!)
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !state.demoMode && Date.now() - state.lastUpdatedMs >= 55000) {
+    loadData(true);
+  }
+});
+
+updateClock();
+setInterval(updateClock, 30000);
+setInterval(() => {
+  if (document.hidden) return;
+  if (!state.demoMode) loadData(true);
+  else scheduleRender();
+}, 60000);
+
+// Expose read-only diagnostic hook for automated testing
+window.__PARKING_EASY_DEBUG__ = () => ({
+  demoMode: state.demoMode,
+  totalIndexedBays: state.index.bays.length,
+  gridCells: state.index.cells.size,
+  renderMode: activeRenderMode,
+  bayMarkersMounted: bayMarkerPool.size,
+  groupMarkersMounted: groupMarkerPool.size,
+  zoom: map.getZoom(),
+  waitWindow: state.waitWindow,
+  displayMode: state.displayMode,
+});
+
+// Initial load
+loadData(false);

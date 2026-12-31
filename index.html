@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="description" content="Parking Easy — High-speed Hong Kong smart parking meter availability & wait-time monitor powered by DATA.GOV.HK." />
+  <meta name="theme-color" content="#FAF8F5" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%239E4756'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='%23fff' font-family='serif' font-weight='700' font-size='36'%3E%E6%98%93%3C/text%3E%3C/svg%3E" />
+  <title>Parking Easy — HK Smart Meter Monitor</title>
+
+  <!-- Leaflet 1.9.4 with Subresource Integrity -->
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+  ></script>
+
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app">
+    <div id="map" role="application" aria-label="Parking Easy Hong Kong Smart Parking Meter Map"></div>
+
+    <!-- Top Floating Masthead & Filters -->
+    <header class="top-bar">
+      <div class="masthead">
+        <div class="brand">
+          <div class="seal" aria-hidden="true">易</div>
+          <div class="brand-text">
+            <div class="brand-title">
+              <span>Parking Easy</span>
+              <span id="phBadge" class="ph-badge" title="Hong Kong General Holiday Schedule Active">HK PH</span>
+            </div>
+            <div class="brand-sub">
+              <span id="statusDot" class="live-dot"></span>
+              <span id="statusLabel">Connecting live DATA.GOV.HK…</span>
+              <span id="hktClock" class="hide-xs"></span>
+            </div>
+          </div>
+        </div>
+        <div class="top-actions">
+          <button id="toggleDisplayBtn" class="btn-pill mono" type="button" title="Toggle Arrival Time vs Elapsed Duration">
+            HH:MM
+          </button>
+          <button id="toggleDemoBtn" class="btn-pill active" type="button" title="Switch between Live DATA.GOV.HK and Offline Demo Mode">
+            Live
+          </button>
+          <button id="refreshBtn" class="icon-btn" type="button" aria-label="Refresh Occupancy Now" title="Refresh Occupancy Now">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="23 4 23 10 17 10"></polyline>
+              <polyline points="1 20 1 14 7 14"></polyline>
+              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+            </svg>
+          </button>
+          <button id="settingsBtn" class="icon-btn" type="button" aria-label="Proxy Settings" title="Configure Live Proxy URL">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Horizontal Filter Pills -->
+      <div class="filter-strip" role="toolbar" aria-label="Parking Meter Filters">
+        <form id="baySearchForm" class="bay-search-form" autocomplete="off">
+          <input id="baySearchInput" class="bay-search-input" type="text" placeholder="Bay / Street" aria-label="Search Parking Bay, Pole ID, or Street Name" />
+          <button class="bay-search-go" type="submit">Go</button>
+        </form>
+
+        <button id="jumpHvBtn" class="chip" type="button" title="Jump to Happy Valley / Causeway Bay">Happy Valley</button>
+        <button id="jump568Btn" class="chip" type="button" title="Jump to Pole 568 (Northcote Close / Sassoon Rd)">568A/B</button>
+
+        <select id="vehicleSelect" class="chip-select" aria-label="Vehicle Type">
+          <option value="A" selected>Private Car</option>
+          <option value="G">Goods Vehicle</option>
+          <option value="C">Coach</option>
+          <option value="ALL">All Vehicles</option>
+        </select>
+
+        <button class="chip lpp-chip active" data-lpp="ALL" type="button">All</button>
+        <button class="chip lpp-chip" data-lpp="120" type="button">2h</button>
+        <button class="chip lpp-chip" data-lpp="60" type="button">1h</button>
+        <button class="chip lpp-chip" data-lpp="30" type="button">30m</button>
+
+        <button id="freePrimeBtn" class="chip prime-toggle" type="button">
+          <span class="dot free"></span>Free + Prime Only
+        </button>
+      </div>
+    </header>
+
+    <!-- Map Utility Stack (GPS Locate Me + Zoom Out/In) -->
+    <div class="map-fab-stack">
+      <button id="locateBtn" class="fab" type="button" aria-label="Locate Me" title="GPS Locate Me">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M12 2v3m0 14v3M2 12h3m14 0h3"></path>
+          <circle cx="12" cy="12" r="7"></circle>
+        </svg>
+      </button>
+      <button id="zoomInBtn" class="fab" type="button" aria-label="Zoom In" title="Zoom In">+</button>
+      <button id="zoomOutBtn" class="fab" type="button" aria-label="Zoom Out" title="Zoom Out (Street / District Summary)">−</button>
+    </div>
+
+    <!-- Bottom Tunable Wait-Time Dock -->
+    <section class="bottom-dock" aria-label="Wait-Time Window and Summary">
+      <div class="dock-summary">
+        <div class="kpi-row">
+          <span class="kpi"><span class="dot free"></span><strong id="cntFree">0</strong> Free</span>
+          <span class="kpi"><span class="dot prime"></span><strong id="cntPrime">0</strong> Prime</span>
+          <span class="kpi"><span class="dot fresh"></span><strong id="cntFresh">0</strong> Fresh</span>
+          <span class="kpi"><span class="dot topup"></span><strong id="cntTopup">0</strong> Top-up</span>
+        </div>
+        <span id="zoomModeHint" class="view-hint">Bay View · Z18</span>
+      </div>
+
+      <div class="slider-block">
+        <div class="slider-header">
+          <span class="slider-label">
+            Prime to Wait Window
+          </span>
+          <span id="waitReadout" class="slider-badge">≤ 20m before limit</span>
+        </div>
+        <input id="waitSlider" class="wait-slider" type="range" min="5" max="60" step="5" value="20" aria-label="Prime wait-time window in minutes before meter limit" />
+        <div class="slider-scale">
+          <span>5m</span>
+          <span>20m (default)</span>
+          <span>40m</span>
+          <span>60m</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Backdrop for Detail Sheet & Modal -->
+    <div id="backdrop" class="sheet-backdrop"></div>
+
+    <!-- Bay Detail Bottom Sheet -->
+    <aside id="detailSheet" class="detail-sheet" aria-hidden="true">
+      <div class="sheet-top">
+        <div>
+          <div id="sheetStatusTag" class="status-tag free">FREE</div>
+          <h2 id="sheetTitle" class="sheet-title">WONG NAI CHUNG ROAD</h2>
+          <div id="sheetSub" class="sheet-sub">黃泥涌道 · Bay 2729A</div>
+        </div>
+        <button id="closeSheetBtn" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+
+      <div class="detail-grid">
+        <div class="detail-cell">
+          <div class="lbl">Arrival (HKT)</div>
+          <div id="sheetArrival" class="val">—</div>
+        </div>
+        <div class="detail-cell">
+          <div class="lbl">Elapsed</div>
+          <div id="sheetElapsed" class="val">—</div>
+        </div>
+        <div class="detail-cell">
+          <div class="lbl">Meter Limit &amp; Rate</div>
+          <div id="sheetRate" class="val">—</div>
+        </div>
+        <div class="detail-cell">
+          <div class="lbl">Operating Hours</div>
+          <div id="sheetHours" class="val sans">—</div>
+        </div>
+      </div>
+
+      <div class="sheet-actions">
+        <a id="sheetNavLink" class="btn-primary" href="https://www.google.com/maps" target="_blank" rel="noopener noreferrer">
+          Navigate in Google Maps
+        </a>
+      </div>
+    </aside>
+
+    <!-- Live Proxy Settings Modal -->
+    <div id="settingsModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modalHeading">
+      <h3 id="modalHeading">Live Data Endpoint</h3>
+      <p>
+        On Netlify, <strong>Parking Easy</strong> automatically uses the built-in edge-cached <code>/api/bays</code> proxy for ultra-fast mobile loads, with automatic fallback to Direct DATA.GOV.HK CSVs (IndexedDB-cached). Optionally specify a custom proxy URL below.
+      </p>
+      <input id="proxyUrlInput" type="url" placeholder="Leave blank for Auto (/api/bays → Direct Live)" />
+      <div class="modal-row">
+        <button id="cancelModalBtn" class="btn-pill" type="button">Cancel</button>
+        <button id="saveProxyBtn" class="btn-pill active" type="button">Save &amp; Go Live</button>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
