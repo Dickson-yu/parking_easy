@@ -21,7 +21,7 @@
     crossorigin=""
   ></script>
 
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=20261231c" />
 </head>
 <body>
   <div id="app">
@@ -53,8 +53,8 @@
             </svg>
             <span id="refreshTimeLabel">--:--</span>
           </button>
-          <button id="settingsBtn" class="icon-btn" type="button" aria-label="Proxy Settings" title="Configure Live Proxy URL">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <button id="settingsBtn" class="icon-btn" type="button" aria-label="Driver Settings" title="Driver Settings">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="3"></circle>
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
             </svg>
@@ -112,7 +112,7 @@
           <span class="kpi"><span class="dot fresh"></span><strong id="cntFresh">0</strong> Fresh</span>
           <span class="kpi"><span class="dot topup"></span><strong id="cntTopup">0</strong> Top-up</span>
         </div>
-        <span id="zoomModeHint" class="view-hint">Bay View · Z18</span>
+        <span id="zoomModeHint" class="view-hint">Bay View · Z17</span>
       </div>
 
       <div class="slider-block">
@@ -134,7 +134,7 @@
       <div id="lastUpdateMeta" class="dock-updated">Last updated: —</div>
     </section>
 
-    <!-- Backdrop for Detail Sheet & Modal -->
+    <!-- Backdrop for Detail Sheet -->
     <div id="backdrop" class="sheet-backdrop"></div>
 
     <!-- Bay Detail Bottom Sheet -->
@@ -178,22 +178,81 @@
       </div>
     </aside>
 
-    <!-- Live Proxy Settings Modal -->
+    <!-- Driver Settings Modal -->
     <div id="settingsModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modalHeading">
-      <h3 id="modalHeading">Live Data Endpoint</h3>
-      <p>
-        On Netlify, <strong>Parking Easy</strong> automatically uses the built-in edge-cached <code>/api/bays</code> proxy for ultra-fast mobile loads, with automatic fallback to Direct DATA.GOV.HK CSVs (IndexedDB-cached). Optionally specify a custom proxy URL below.
-      </p>
-      <input id="proxyUrlInput" type="url" placeholder="Leave blank for Auto (/api/bays → Direct Live)" />
-      <div class="modal-row">
-        <button id="cancelModalBtn" class="btn-pill" type="button">Cancel</button>
-        <button id="saveProxyBtn" class="btn-pill active" type="button">Save &amp; Go Live</button>
+      <div class="settings-header">
+        <h3 id="modalHeading">Driver Settings</h3>
+        <button id="closeSettingsBtn" class="icon-btn" type="button" aria-label="Close Settings">✕</button>
       </div>
+
+      <div class="settings-list">
+        <div class="settings-row">
+          <label for="prefDisplayMode">Bay Pill Format</label>
+          <select id="prefDisplayMode" class="settings-select">
+            <option value="both">Parked + Elapsed (Default)</option>
+            <option value="time">Arrival Time (HH:MM)</option>
+            <option value="elapsed">Elapsed Duration (1h 45m)</option>
+          </select>
+        </div>
+
+        <div class="settings-row">
+          <label for="prefRefreshSec">Auto-Refresh</label>
+          <select id="prefRefreshSec" class="settings-select">
+            <option value="30">Every 30s</option>
+            <option value="60">Every 60s (Default)</option>
+            <option value="120">Every 2 min</option>
+            <option value="0">Manual Only</option>
+          </select>
+        </div>
+
+        <div class="settings-row">
+          <label for="prefTopupGrace">HKeMeter Top-Up Grace</label>
+          <select id="prefTopupGrace" class="settings-select">
+            <option value="10">10m past limit</option>
+            <option value="20">20m past limit (Default)</option>
+            <option value="30">30m past limit</option>
+          </select>
+        </div>
+
+        <div class="settings-row">
+          <label for="prefStartArea">Startup Area</label>
+          <select id="prefStartArea" class="settings-select">
+            <option value="last">Remember Last Map View</option>
+            <option value="hv">Happy Valley / CWB</option>
+            <option value="568">Pole 568 (Pokfulam)</option>
+            <option value="gps">My GPS Location</option>
+          </select>
+        </div>
+
+        <label class="settings-check-row" for="prefHideTopup">
+          <span>Hide Overnight / Top-Up Bays</span>
+          <input id="prefHideTopup" type="checkbox" />
+        </label>
+      </div>
+
+      <div class="diag-box" aria-label="Connection Diagnostics">
+        <div class="diag-row">
+          <span>Data Source</span>
+          <strong id="diagSource">Connecting…</strong>
+        </div>
+        <div class="diag-row">
+          <span>Indexed Bays</span>
+          <strong id="diagBays">0</strong>
+        </div>
+        <div class="diag-row">
+          <span>TD Feed Time</span>
+          <strong id="diagFeedTime">—</strong>
+        </div>
+      </div>
+
+      <button id="clearCacheBtn" class="btn-secondary" type="button">
+        Clear Cache &amp; Reconnect
+      </button>
     </div>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </div>
 
-  <script type="module" src="./js/app.js"></script>
+  <script type="module" src="./js/app.js?v=20261231c"></script>
 </body>
 </html>

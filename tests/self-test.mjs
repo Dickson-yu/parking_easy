@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { performance } from "node:perf_hooks";
 import {
   BayStabilityTracker,
@@ -354,6 +356,104 @@ await test("Overnight daily batch-reset detection flags 06:00/07:00 AM HKT accur
   );
   assert.equal(clsBoth.pillText, "15:25");
   assert.equal(clsBoth.subText, "2h 5m");
+});
+
+await test("classifyBay honors custom topupGrace (10m vs 30m)", () => {
+  const now = hktEpoch(2026, 12, 30, 14, 0);
+  const bay135m = { id: "2729A", op: "D", lpp: 120, meterStatus: "N", status: "O", changedTs: now - 135 * 60000 };
+  assert.equal(classifyBay(bay135m, now, { waitWindow: 20, topupGrace: 10 }).tier, "topup");
+  assert.equal(classifyBay(bay135m, now, { waitWindow: 20, topupGrace: 10 }).statusLabel, "Likely HKeMeter Top-Up (>10m past limit)");
+  assert.equal(classifyBay(bay135m, now, { waitWindow: 20, topupGrace: 20 }).tier, "prime");
+  assert.equal(classifyBay(bay135m, now, { waitWindow: 20, topupGrace: 30 }).tier, "prime");
+
+  const bay155m = { id: "2729A", op: "D", lpp: 120, meterStatus: "N", status: "O", changedTs: now - 155 * 60000 };
+  assert.equal(classifyBay(bay155m, now, { waitWindow: 20, topupGrace: 30 }).tier, "topup");
+  assert.equal(classifyBay(bay155m, now, { waitWindow: 20, topupGrace: 30 }).statusLabel, "Likely HKeMeter Top-Up (>30m past limit)");
+});
+
+await test("Netlify /api/bays sends If-None-Match (304) and serves stale warm cache on upstream 503", async () => {
+  resetCacheForTest();
+  const realDateNow = Date.now;
+  let fakeNow = Date.parse("2026-12-31T09:00:00Z");
+  Date.now = () => fakeNow;
+
+  const mockSpaceCsv = [
+    "PoleId,ParkingSpaceId,District,District_tc,SubDistrict,SubDistrict_tc,Street,Street_tc,SectionOfStreet,SectionOfStreet_tc,Latitude,Longitude,VehicleType,LPP,OperatingPeriod,TimeUnit,PaymentUnit",
+    "2729,2729A,Wan Chai,灣仔,Happy Valley,跑馬地,WONG NAI CHUNG ROAD,黃泥涌道,RACECOURSE,馬場,22.274418,114.183312,A,120,D,15,4.0",
+  ].join("\n");
+  const mockOccCsv = [
+    "ParkingSpaceId,ParkingMeterStatus,OccupancyStatus,OccupancyDateChanged",
+    "2729A,N,V,12/31/2026 04:50:00 PM",
+  ].join("\n");
+
+  let sawIfNoneMatch = null;
+  let mode = "ok";
+  const mockFetch = async (url, opts) => {
+    if (mode === "503") return new Response("unavailable", { status: 503 });
+    if (url.includes("spaceinfo")) return new Response(mockSpaceCsv, { status: 200 });
+    sawIfNoneMatch = opts?.headers?.["If-None-Match"] || null;
+    if (mode === "304") return new Response(null, { status: 304 });
+    return new Response(mockOccCsv, {
+      status: 200,
+      headers: { etag: '"TAG-V1"', "last-modified": "Thu, 31 Dec 2026 08:59:00 GMT" },
+    });
+  };
+
+  try {
+    const req = new Request("https://parking-easy.netlify.app/api/bays?minLat=22.27&maxLat=22.28&minLng=114.18&maxLng=114.19");
+    const r1 = await handleBaysRequest(req, mockFetch);
+    assert.equal(r1.status, 200);
+    const j1 = await r1.json();
+    assert.equal(j1.count, 1);
+    assert.equal(j1.stale, false);
+
+    // Advance past 55s OCC TTL -> expect If-None-Match + 304 handling
+    fakeNow += 60000;
+    mode = "304";
+    const r2 = await handleBaysRequest(req, mockFetch);
+    assert.equal(r2.status, 200);
+    assert.equal(sawIfNoneMatch, '"TAG-V1"');
+    const j2 = await r2.json();
+    assert.equal(j2.feedNotModified, true);
+    assert.equal(j2.count, 1);
+    assert.equal(j2.stale, false);
+
+    // Advance past OCC TTL again and simulate upstream 503 -> must preserve warm cached bays
+    fakeNow += 60000;
+    mode = "503";
+    const r3 = await handleBaysRequest(req, mockFetch);
+    assert.equal(r3.status, 200);
+    const j3 = await r3.json();
+    assert.equal(j3.stale, true);
+    assert.equal(j3.count, 1);
+    assert.equal(j3.bays[0].id, "2729A");
+  } finally {
+    Date.now = realDateNow;
+    resetCacheForTest();
+  }
+});
+
+await test("Static config & asset integrity (cache-busting, no CORS preflight headers, Driver Settings UI)", () => {
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const toml = fs.readFileSync(path.join(root, "netlify.toml"), "utf8");
+  const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+  const appJs = fs.readFileSync(path.join(root, "js", "app.js"), "utf8");
+
+  // netlify.toml must force revalidation on /js/* and /styles.css
+  const matches = toml.match(/Cache-Control\s*=\s*"public,\s*max-age=0,\s*must-revalidate"/g) || [];
+  assert.ok(matches.length >= 2, "netlify.toml must set max-age=0, must-revalidate for /js/* and /styles.css");
+
+  // index.html must cache-bust CSS & JS, include Driver Settings, and omit removed buttons
+  assert.match(html, /href="\.\/styles\.css\?v=[^"]+"/);
+  assert.match(html, /src="\.\/js\/app\.js\?v=[^"]+"/);
+  assert.ok(html.includes('id="settingsBtn"'));
+  assert.ok(html.includes('id="settingsModal"'));
+  assert.ok(!html.includes('id="toggleDemoBtn"'));
+  assert.ok(!html.includes('id="toggleDisplayBtn"'));
+
+  // js/app.js must cache-bust engine.js and never send If-None-Match from browser fetch
+  assert.match(appJs, /from\s+"\.\/engine\.js\?v=[^"]+"/);
+  assert.ok(!appJs.includes("If-None-Match"), "Browser code must not send manual If-None-Match header");
 });
 
 await test("BayStabilityTracker distinguishes silent O->O resets from clean O->V->O turnover", () => {

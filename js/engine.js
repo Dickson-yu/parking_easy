@@ -742,8 +742,9 @@ export function classifyBay(bay, nowMs, opts = {}) {
   const subText = displayMode === "both" ? elapsedLabel : "";
 
   const lpp = bay.lpp || 120;
+  const topupGrace = opts.topupGrace !== undefined ? opts.topupGrace : TOPUP_GRACE_MIN;
   const primeStart = Math.max(0, lpp - waitWindow);
-  const primeEnd = lpp + TOPUP_GRACE_MIN;
+  const primeEnd = lpp + topupGrace;
 
   let tier;
   let statusLabel;
@@ -763,7 +764,7 @@ export function classifyBay(bay, nowMs, opts = {}) {
     statusLabel =
       isPrevDay || elapsedMin >= 720
         ? "Overnight / Likely HKeMeter Top-Up"
-        : "Likely HKeMeter Top-Up (>20m past limit)";
+        : `Likely HKeMeter Top-Up (>${topupGrace}m past limit)`;
   } else {
     tier = "fresh";
     statusLabel = "Freshly Parked";

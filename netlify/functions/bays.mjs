@@ -12,6 +12,7 @@ const DIRECT_OCC_URL =
 
 const SPACE_TTL_MS = 12 * 60 * 60 * 1000; // 12h warm container cache
 const OCC_TTL_MS = 55 * 1000; // Align closely with DATA.GOV.HK s-maxage=60
+const UPSTREAM_TIMEOUT_MS = 8000;
 
 let cachedSpaces = null;
 let spaceExpiresAt = 0;
@@ -20,6 +21,7 @@ let occEtag = null;
 let occLastModified = null;
 let occLastModifiedRaw = null;
 let lastFeedNotModified = false;
+let lastRefreshStale = false;
 let spatialIndex = new SpatialBayIndex();
 let inflightRefresh = null;
 
@@ -29,12 +31,20 @@ function parseHttpDateMs(val) {
   return Number.isFinite(ms) ? ms : null;
 }
 
+function makeTimeoutSignal(timeoutMs) {
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  return undefined;
+}
+
 async function ensureFreshIndex(fetchImpl = fetch) {
   const now = Date.now();
   const needSpaces = !cachedSpaces || now >= spaceExpiresAt;
   const needOcc = !cachedSpaces || now >= occExpiresAt;
 
   if (!needSpaces && !needOcc) {
+    lastRefreshStale = false;
     return spatialIndex;
   }
 
@@ -50,8 +60,10 @@ async function ensureFreshIndex(fetchImpl = fetch) {
     let occWas304 = false;
 
     if (needSpaces) {
+      const spaceSignal = makeTimeoutSignal(UPSTREAM_TIMEOUT_MS);
+      const spaceOpts = spaceSignal ? { signal: spaceSignal } : undefined;
       tasks.push(
-        fetchImpl(DIRECT_SPACE_URL).then(async (r) => {
+        fetchImpl(DIRECT_SPACE_URL, spaceOpts).then(async (r) => {
           if (!r.ok) throw new Error(`Space CSV HTTP ${r.status}`);
           newSpaces = parseSpacesCsv(await r.text());
         })
@@ -63,8 +75,12 @@ async function ensureFreshIndex(fetchImpl = fetch) {
       if (occEtag && !needSpaces && spatialIndex.bays.length > 0) {
         reqHeaders["If-None-Match"] = occEtag;
       }
+      const occSignal = makeTimeoutSignal(UPSTREAM_TIMEOUT_MS);
+      const occOpts = occSignal
+        ? { headers: reqHeaders, signal: occSignal }
+        : { headers: reqHeaders };
       tasks.push(
-        fetchImpl(DIRECT_OCC_URL, { headers: reqHeaders }).then(async (r) => {
+        fetchImpl(DIRECT_OCC_URL, occOpts).then(async (r) => {
           if (r.status === 304) {
             occWas304 = true;
             return;
@@ -96,10 +112,19 @@ async function ensureFreshIndex(fetchImpl = fetch) {
       lastFeedNotModified = occWas304;
       occExpiresAt = Date.now() + OCC_TTL_MS;
     }
+    lastRefreshStale = false;
   })();
 
   try {
     await inflightRefresh;
+  } catch (err) {
+    if (spatialIndex.bays.length > 0) {
+      // Serve last known good warm index on transient upstream failure
+      lastRefreshStale = true;
+      occExpiresAt = Date.now() + 10000;
+      return spatialIndex;
+    }
+    throw err;
   } finally {
     inflightRefresh = null;
   }
@@ -114,6 +139,7 @@ export function resetCacheForTest() {
   occLastModified = null;
   occLastModifiedRaw = null;
   lastFeedNotModified = false;
+  lastRefreshStale = false;
   spatialIndex = new SpatialBayIndex();
   inflightRefresh = null;
 }
@@ -122,7 +148,7 @@ export async function handleBaysRequest(request, fetchImpl = fetch) {
   const headers = {
     "Content-Type": "application/json; charset=utf-8",
     "Access-Control-Allow-Origin": "*",
-    "Cache-Control": "public, max-age=30, s-maxage=60, stale-while-revalidate=15",
+    "Cache-Control": "public, max-age=15, s-maxage=60, stale-while-revalidate=15",
   };
 
   if (request.method === "OPTIONS") {
@@ -154,6 +180,9 @@ export async function handleBaysRequest(request, fetchImpl = fetch) {
 
     const index = await ensureFreshIndex(fetchImpl);
     const bays = index.queryBBox(minLat, maxLat, minLng, maxLng, vehicleType, lpp);
+    const resHeaders = lastRefreshStale
+      ? { ...headers, "Cache-Control": "public, max-age=5, s-maxage=10" }
+      : headers;
 
     return new Response(
       JSON.stringify({
@@ -161,11 +190,12 @@ export async function handleBaysRequest(request, fetchImpl = fetch) {
         feedUpdatedAt: occLastModified,
         feedLastModified: occLastModifiedRaw,
         feedNotModified: lastFeedNotModified,
+        stale: lastRefreshStale,
         totalIndexed: index.bays.length,
         count: bays.length,
         bays,
       }),
-      { status: 200, headers }
+      { status: 200, headers: resHeaders }
     );
   } catch (err) {
     return new Response(

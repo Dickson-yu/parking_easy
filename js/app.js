@@ -15,10 +15,10 @@ import {
   pad2,
   parseOccupancyCsv,
   parseSpacesCsv,
-} from "./engine.js";
+} from "./engine.js?v=20261231c";
 
 /* ============================================================================
-   1. CONSTANTS & SAFE STORAGE + INDEXEDDB PERSISTENT CACHE
+   1. CONSTANTS, HELPERS & INDEXEDDB PERSISTENT CACHE
    ============================================================================ */
 const DIRECT_SPACE_URL =
   "https://resource.data.one.gov.hk/td/psiparkingspaces/spaceinfo/parkingspaces.csv";
@@ -27,6 +27,8 @@ const DIRECT_OCC_URL =
 
 const SPACE_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const OCC_CACHE_TTL_MS = 50 * 1000; // 50s (< 60s poll interval to eliminate TTL drift!)
+const PROXY_TIMEOUT_MS = 10000;
+const DIRECT_TIMEOUT_MS = 15000;
 const STREET_ZOOM_THRESHOLD = 17;
 const DISTRICT_ZOOM_THRESHOLD = 15;
 const MAX_BAY_MARKERS = 260;
@@ -34,20 +36,45 @@ const MAX_GROUP_MARKERS = 85;
 const IDB_NAME = "parking_easy_cache_v1";
 const IDB_STORE = "kv";
 
-function safeGetStorage(key, fallback) {
-  try {
-    const v = window.localStorage.getItem(key);
-    return v !== null ? v : fallback;
-  } catch {
-    return fallback;
-  }
+function onId(id, event, handler) {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener(event, handler);
+  return el;
 }
 
-function safeSetStorage(key, val) {
+async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+  const controller = new AbortController();
+  const callerSignal = options.signal;
+  let timedOut = false;
+
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort();
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
   try {
-    window.localStorage.setItem(key, val);
-  } catch {
-    /* ignore */
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    if (timedOut) {
+      const timeoutErr = new Error(`Request timed out after ${timeoutMs}ms`);
+      timeoutErr.name = "TimeoutError";
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (callerSignal) {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    }
   }
 }
 
@@ -100,22 +127,113 @@ async function idbSet(key, val) {
   });
 }
 
+async function idbDelete(key) {
+  const db = await openIdb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
 /* ============================================================================
-   2. APP STATE
+   2. DRIVER PREFERENCES & APP STATE
    ============================================================================ */
+const PREFS_KEY = "parking_easy_prefs_v1";
+const DEFAULT_PREFS = {
+  displayMode: "both",
+  refreshSec: 60,
+  topupGrace: 20,
+  hideTopup: false,
+  startArea: "last",
+  lastView: null,
+};
+
+function loadPrefs() {
+  try {
+    const raw = window.localStorage.getItem(PREFS_KEY);
+    if (!raw) return { ...DEFAULT_PREFS };
+    const parsed = JSON.parse(raw);
+    const displayMode = ["both", "time", "elapsed"].includes(parsed.displayMode)
+      ? parsed.displayMode
+      : DEFAULT_PREFS.displayMode;
+    const refreshSec = [0, 30, 60, 120].includes(Number(parsed.refreshSec))
+      ? Number(parsed.refreshSec)
+      : DEFAULT_PREFS.refreshSec;
+    const topupGrace = [10, 20, 30].includes(Number(parsed.topupGrace))
+      ? Number(parsed.topupGrace)
+      : DEFAULT_PREFS.topupGrace;
+    const startArea = ["last", "hv", "568", "gps"].includes(parsed.startArea)
+      ? parsed.startArea
+      : DEFAULT_PREFS.startArea;
+    const lv = parsed.lastView;
+    const lastView =
+      lv &&
+      Number.isFinite(lv.lat) &&
+      Number.isFinite(lv.lng) &&
+      Number.isFinite(lv.zoom) &&
+      lv.lat >= 22.0 &&
+      lv.lat <= 22.7 &&
+      lv.lng >= 113.7 &&
+      lv.lng <= 114.6
+        ? { lat: lv.lat, lng: lv.lng, zoom: Math.min(20, Math.max(12, Math.round(lv.zoom))) }
+        : null;
+    return {
+      displayMode,
+      refreshSec,
+      topupGrace,
+      hideTopup: Boolean(parsed.hideTopup),
+      startArea,
+      lastView,
+    };
+  } catch {
+    return { ...DEFAULT_PREFS };
+  }
+}
+
+function savePrefs() {
+  try {
+    window.localStorage.setItem(
+      PREFS_KEY,
+      JSON.stringify({
+        displayMode: state.displayMode,
+        refreshSec: state.refreshSec,
+        topupGrace: state.topupGrace,
+        hideTopup: state.hideTopup,
+        startArea: state.startArea,
+        lastView: state.lastView,
+      })
+    );
+  } catch {
+    /* ignore in restricted environments */
+  }
+}
+
+const initialPrefs = loadPrefs();
+
 const state = {
   demoMode: false,
-  proxyUrl: safeGetStorage("parking_easy_proxy_url", safeGetStorage("hk_meter_proxy_url", "")),
   netlifyApiStatus: "unknown", // "unknown" | "available" | "unavailable"
+  dataSourceLabel: "Connecting…",
   directSpaceCache: null,
   directSpaceExpiresAt: 0,
   directOccMap: null,
   directOccExpiresAt: 0,
-  occEtag: null,
   feedUpdatedAt: null,
   demoAnchorMs: Date.now(),
   tracker: new BayStabilityTracker(),
-  displayMode: "both", // Always show parked HH:MM + elapsed duration together
+  displayMode: initialPrefs.displayMode,
+  refreshSec: initialPrefs.refreshSec,
+  topupGrace: initialPrefs.topupGrace,
+  hideTopup: initialPrefs.hideTopup,
+  startArea: initialPrefs.startArea,
+  lastView: initialPrefs.lastView,
   waitWindow: 20,
   vehicleType: "A",
   lppFilter: "ALL",
@@ -124,6 +242,7 @@ const state = {
   selectedBayId: null,
   lastUpdatedMs: 0,
   fetchTimer: null,
+  pollTimerId: null,
   abortCtrl: null,
   renderRaf: 0,
   isFetching: false,
@@ -132,9 +251,20 @@ const state = {
 /* ============================================================================
    3. LEAFLET MAP + TILE LAYER WITH FALLBACK
    ============================================================================ */
+function getInitialMapView() {
+  if (state.startArea === "568") {
+    return { center: [22.268132, 114.130187], zoom: 18 };
+  }
+  if (state.startArea === "last" && state.lastView) {
+    return { center: [state.lastView.lat, state.lastView.lng], zoom: state.lastView.zoom };
+  }
+  return { center: [22.2736, 114.1842], zoom: 17 };
+}
+
+const initialView = getInitialMapView();
 const map = L.map("map", {
-  center: [22.2736, 114.1842], // Happy Valley / Causeway Bay dense hub (47 demo bays + rich live area)
-  zoom: 17,
+  center: initialView.center,
+  zoom: initialView.zoom,
   minZoom: 12,
   maxZoom: 20,
   zoomControl: false,
@@ -181,9 +311,9 @@ const bayMarkerPool = new Map(); // bayId -> { marker, tier, pillText, dx, dy, s
 const groupMarkerPool = new Map(); // groupKey -> { marker, sig }
 
 /* ============================================================================
-   4. DATA LOADING PIPELINE (CUSTOM PROXY -> NETLIFY /api/bays -> DIRECT -> DEMO)
+   4. DATA LOADING PIPELINE (NETLIFY /api/bays -> DIRECT DATA.GOV.HK -> DEMO)
    ============================================================================ */
-async function fetchFromProxy(baseUrl, signal) {
+async function fetchFromProxy(baseUrl, signal, forceRefresh = false) {
   const bounds = map.getBounds().pad(0.25);
   const params = new URLSearchParams({
     minLat: bounds.getSouth().toFixed(5),
@@ -196,12 +326,29 @@ async function fetchFromProxy(baseUrl, signal) {
   }
   const base = baseUrl.replace(/\/+$/, "");
   const endpoint = `${base}/api/bays?${params.toString()}`;
-  const resp = await fetch(endpoint, { signal });
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const resp = await fetchWithTimeout(
+    endpoint,
+    { signal, cache: forceRefresh ? "no-cache" : "default" },
+    PROXY_TIMEOUT_MS
+  );
+  if (!resp.ok) {
+    const err = new Error(`HTTP ${resp.status}`);
+    err.status = resp.status;
+    err.isStaticFallback = resp.status === 404;
+    throw err;
+  }
   const ct = resp.headers.get("content-type") || "";
-  if (!ct.includes("application/json")) throw new Error("Non-JSON API response");
+  if (!ct.includes("application/json")) {
+    const err = new Error("Non-JSON API response");
+    err.isStaticFallback = true;
+    throw err;
+  }
   const data = await resp.json();
-  if (!Array.isArray(data.bays)) throw new Error("Malformed API payload");
+  if (!Array.isArray(data.bays)) {
+    const err = new Error("Malformed API payload");
+    err.isStaticFallback = false;
+    throw err;
+  }
   return data;
 }
 
@@ -223,7 +370,7 @@ async function fetchDirectLiveData(signal, forceOccRefresh = false) {
   // 2. Fetch static spaces CSV only if absent or expired
   if (!state.directSpaceCache || now >= state.directSpaceExpiresAt) {
     tasks.push(
-      fetch(DIRECT_SPACE_URL, { signal })
+      fetchWithTimeout(DIRECT_SPACE_URL, { signal }, DIRECT_TIMEOUT_MS)
         .then((r) => {
           if (!r.ok) throw new Error(`Space CSV HTTP ${r.status}`);
           return r.text();
@@ -239,23 +386,13 @@ async function fetchDirectLiveData(signal, forceOccRefresh = false) {
     );
   }
 
-  // 3. Fetch live occupancy CSV when forced or expired (50s TTL prevents 60s drift!)
+  // 3. Fetch live occupancy CSV without custom request headers (avoids CORS preflight failure on resource.data.one.gov.hk)
   if (forceOccRefresh || !state.directOccMap || now >= state.directOccExpiresAt) {
-    const reqHeaders = {};
-    if (state.occEtag && state.directOccMap) {
-      reqHeaders["If-None-Match"] = state.occEtag;
-    }
     tasks.push(
-      fetch(DIRECT_OCC_URL, { signal, cache: "no-cache", headers: reqHeaders })
+      fetchWithTimeout(DIRECT_OCC_URL, { signal, cache: "no-cache" }, DIRECT_TIMEOUT_MS)
         .then(async (r) => {
-          if (r.status === 304) {
-            state.directOccExpiresAt = Date.now() + OCC_CACHE_TTL_MS;
-            return;
-          }
           if (!r.ok) throw new Error(`Occupancy CSV HTTP ${r.status}`);
-          const etag = r.headers.get("etag");
           const lastMod = r.headers.get("last-modified");
-          if (etag) state.occEtag = etag;
           if (lastMod) {
             const ms = Date.parse(lastMod);
             if (Number.isFinite(ms)) state.feedUpdatedAt = ms;
@@ -294,11 +431,16 @@ function setRefreshingUi(active) {
 async function loadData(forceRefresh = false) {
   const nowMs = Date.now();
 
+  // Never remain trapped in Demo Mode on manual refresh / auto-retry
+  if (forceRefresh && state.demoMode) {
+    state.demoMode = false;
+  }
+
   if (state.demoMode) {
-    // Keep Demo arrival times anchored to demoAnchorMs so refreshing doesn't shift HH:MM forward!
     if (state.index.bays.length === 0 || !state.demoAnchorMs) {
       state.demoAnchorMs = nowMs;
     }
+    state.dataSourceLabel = "Offline Demo";
     state.index.rebuild(buildDemoBays(state.demoAnchorMs));
     state.lastUpdatedMs = nowMs;
     updateStatusHeader("Demo · Happy Valley & Pole 568", true);
@@ -312,20 +454,7 @@ async function loadData(forceRefresh = false) {
   setRefreshingUi(true);
 
   try {
-    // Priority 1: User-configured custom proxy URL
-    if (state.proxyUrl) {
-      updateStatusHeader("Syncing Proxy…", false);
-      const data = await fetchFromProxy(state.proxyUrl, signal);
-      state.tracker.observe(data.bays, Date.now());
-      if (Number.isFinite(data.feedUpdatedAt)) state.feedUpdatedAt = data.feedUpdatedAt;
-      state.index.rebuild(data.bays);
-      state.lastUpdatedMs = Date.now();
-      updateStatusHeader(`Live Proxy · ${data.bays.length} bays${formatFeedSuffix(data.feedUpdatedAt)}`, false);
-      scheduleRender();
-      return;
-    }
-
-    // Priority 2: Built-in Netlify Edge/Serverless Function (/api/bays) on hosted HTTPS origins
+    // Priority 1: Built-in Netlify Edge/Serverless Function (/api/bays) on hosted HTTPS origins
     const canTryNetlifyApi =
       window.location.protocol === "https:" &&
       window.location.hostname !== "localhost" &&
@@ -335,47 +464,72 @@ async function loadData(forceRefresh = false) {
     if (canTryNetlifyApi) {
       try {
         updateStatusHeader("Syncing Edge Live…", false);
-        const data = await fetchFromProxy(window.location.origin, signal);
+        const data = await fetchFromProxy(window.location.origin, signal, forceRefresh);
         state.netlifyApiStatus = "available";
+        state.dataSourceLabel = data.stale ? "Live Edge (cached)" : "Live Edge (/api/bays)";
         state.tracker.observe(data.bays, Date.now());
         if (Number.isFinite(data.feedUpdatedAt)) state.feedUpdatedAt = data.feedUpdatedAt;
         state.index.rebuild(data.bays);
         state.lastUpdatedMs = Date.now();
-        updateStatusHeader(`Live Edge · ${data.bays.length} bays${formatFeedSuffix(data.feedUpdatedAt)}`, false);
+        const staleTag = data.stale ? " (cached)" : "";
+        updateStatusHeader(
+          `Live Edge · ${data.bays.length} bays${formatFeedSuffix(data.feedUpdatedAt)}${staleTag}`,
+          false
+        );
         scheduleRender();
         return;
       } catch (apiErr) {
         if (apiErr && apiErr.name === "AbortError") return;
-        // Mark unavailable on 404/non-JSON (e.g. local python static server) so we don't retry every pan
-        state.netlifyApiStatus = "unavailable";
+        // Only permanently disable /api/bays on confirmed static host (404 / non-JSON HTML)
+        if (apiErr && apiErr.isStaticFallback) {
+          state.netlifyApiStatus = "unavailable";
+        }
       }
     }
 
-    // Priority 3: Direct Live DATA.GOV.HK CSV (with IndexedDB 24h space cache)
+    // Priority 2: Direct Live DATA.GOV.HK CSV (with IndexedDB 24h space cache)
     updateStatusHeader(state.directSpaceCache ? "Refreshing Live…" : "Loading HK Meters…", false);
     await fetchDirectLiveData(signal, forceRefresh);
+    state.dataSourceLabel = "Direct DATA.GOV.HK";
     state.tracker.observe(state.index.bays, Date.now());
     state.lastUpdatedMs = Date.now();
-    updateStatusHeader(`Live · ${state.index.bays.length.toLocaleString()} HK bays${formatFeedSuffix(state.feedUpdatedAt)}`, false);
+    updateStatusHeader(
+      `Live · ${state.index.bays.length.toLocaleString()} HK bays${formatFeedSuffix(state.feedUpdatedAt)}`,
+      false
+    );
     scheduleRender();
   } catch (err) {
     if (err && err.name === "AbortError") return;
-    // Priority 4: Graceful Demo Fallback
-    state.demoMode = true;
-    state.demoAnchorMs = Date.now();
-    state.index.rebuild(buildDemoBays(state.demoAnchorMs));
-    state.lastUpdatedMs = Date.now();
-    updateStatusHeader("Offline · Demo Mode", true);
-    scheduleRender();
-    showToast("Live feed unavailable here — switched to Demo Mode");
+    // Preserve last known live bays instead of wiping the map with Demo data
+    if (state.index.bays.length > 0 && !state.demoMode) {
+      state.dataSourceLabel = "Retrying (last live)";
+      updateStatusHeader(
+        `Retrying · ${state.index.bays.length.toLocaleString()} bays${formatFeedSuffix(state.feedUpdatedAt)}`,
+        false
+      );
+      showToast("Connection issue — showing last live data (tap refresh to retry)");
+      scheduleRender();
+    } else {
+      state.demoMode = true;
+      state.dataSourceLabel = "Offline Demo";
+      state.demoAnchorMs = Date.now();
+      state.index.rebuild(buildDemoBays(state.demoAnchorMs));
+      state.lastUpdatedMs = Date.now();
+      updateStatusHeader("Offline · Demo Mode", true);
+      scheduleRender();
+      showToast("Live feed unavailable here — switched to Demo Mode");
+    }
   } finally {
     setRefreshingUi(false);
   }
 }
 
 function scheduleLiveReload() {
-  const usesViewportProxy =
-    !state.demoMode && (Boolean(state.proxyUrl) || state.netlifyApiStatus === "available");
+  const c = map.getCenter();
+  state.lastView = { lat: Number(c.lat.toFixed(6)), lng: Number(c.lng.toFixed(6)), zoom: map.getZoom() };
+  savePrefs();
+
+  const usesViewportProxy = !state.demoMode && state.netlifyApiStatus === "available";
   if (!usesViewportProxy) {
     scheduleRender();
     return;
@@ -431,6 +585,7 @@ function renderMap() {
     hktNow,
     displayMode: state.displayMode,
     waitWindow: state.waitWindow,
+    topupGrace: state.topupGrace,
   };
 
   let cFree = 0;
@@ -442,12 +597,14 @@ function renderMap() {
   for (let i = 0, len = sourceBays.length; i < len; i++) {
     const bay = sourceBays[i];
     const cls = classifyBay(bay, nowMs, opts);
-    if (state.freePrimeOnly && cls.tier !== "free" && cls.tier !== "prime") continue;
 
     if (cls.tier === "free") cFree++;
     else if (cls.tier === "prime") cPrime++;
     else if (cls.tier === "fresh") cFresh++;
     else if (cls.tier === "topup") cTopup++;
+
+    if (state.freePrimeOnly && cls.tier !== "free" && cls.tier !== "prime") continue;
+    if (state.hideTopup && cls.tier === "topup") continue;
 
     classified.push({ bay, cls });
   }
@@ -508,7 +665,8 @@ function renderBayPillsDiffed(items) {
     return (TIER_PRIORITY[b.cls.tier] || 0) - (TIER_PRIORITY[a.cls.tier] || 0);
   });
 
-  const collider = new PixelCollisionHash(52, 33);
+  const isTwoLineMode = state.displayMode === "both";
+  const collider = new PixelCollisionHash(isTwoLineMode ? 52 : 44, isTwoLineMode ? 33 : 23);
   const nextIds = new Set();
   let renderedCount = 0;
 
@@ -754,18 +912,46 @@ function closeOverlays() {
   if (hadSelection) scheduleRender();
 }
 
+function updateDiagnostics() {
+  const srcEl = document.getElementById("diagSource");
+  const baysEl = document.getElementById("diagBays");
+  const feedEl = document.getElementById("diagFeedTime");
+  if (srcEl) srcEl.textContent = state.dataSourceLabel || "Connecting…";
+  if (baysEl) baysEl.textContent = state.index.bays.length.toLocaleString();
+  if (feedEl) {
+    feedEl.textContent = Number.isFinite(state.feedUpdatedAt)
+      ? formatHktTimeWithSeconds(state.feedUpdatedAt)
+      : state.demoMode
+      ? "Demo (offline)"
+      : "—";
+  }
+}
+
 function openSettingsModal() {
   detailSheet.classList.remove("open");
   detailSheet.setAttribute("aria-hidden", "true");
   state.selectedBayId = null;
-  document.getElementById("proxyUrlInput").value = state.proxyUrl;
+
+  const dm = document.getElementById("prefDisplayMode");
+  const rs = document.getElementById("prefRefreshSec");
+  const tg = document.getElementById("prefTopupGrace");
+  const sa = document.getElementById("prefStartArea");
+  const ht = document.getElementById("prefHideTopup");
+  if (dm) dm.value = state.displayMode;
+  if (rs) rs.value = String(state.refreshSec);
+  if (tg) tg.value = String(state.topupGrace);
+  if (sa) sa.value = state.startArea;
+  if (ht) ht.checked = state.hideTopup;
+
+  updateDiagnostics();
   backdrop.classList.add("open");
-  settingsModal.classList.add("open");
+  if (settingsModal) settingsModal.classList.add("open");
 }
 
 let toastTimer = null;
 function showToast(msg) {
   const el = document.getElementById("toast");
+  if (!el) return;
   el.textContent = msg;
   el.classList.add("show");
   clearTimeout(toastTimer);
@@ -809,18 +995,23 @@ function updateLastUpdatedDisplay() {
       btnLbl.textContent = "--:--";
     }
   }
+  updateDiagnostics();
 }
 
 function updateStatusHeader(text, isDemo) {
-  document.getElementById("statusLabel").textContent = text;
-  document.getElementById("statusDot").classList.toggle("demo", isDemo);
+  const lbl = document.getElementById("statusLabel");
+  const dot = document.getElementById("statusDot");
+  if (lbl) lbl.textContent = text;
+  if (dot) dot.classList.toggle("demo", isDemo);
   updateLastUpdatedDisplay();
 }
 
 function updateClock() {
   const p = getHktParts(Date.now());
-  document.getElementById("hktClock").textContent = `· ${pad2(p.hour)}:${pad2(p.minute)} HKT`;
-  document.getElementById("phBadge").classList.toggle("show", p.isHoliday);
+  const clk = document.getElementById("hktClock");
+  const ph = document.getElementById("phBadge");
+  if (clk) clk.textContent = `· ${pad2(p.hour)}:${pad2(p.minute)} HKT`;
+  if (ph) ph.classList.toggle("show", p.isHoliday);
   updateLastUpdatedDisplay();
 }
 
@@ -836,7 +1027,8 @@ function ensureBayVisibleInFilters(bay) {
   const relaxed = [];
   if (state.vehicleType !== "ALL" && bay.vt !== state.vehicleType) {
     state.vehicleType = "ALL";
-    document.getElementById("vehicleSelect").value = "ALL";
+    const vs = document.getElementById("vehicleSelect");
+    if (vs) vs.value = "ALL";
     relaxed.push("All Vehicles");
   }
   if (state.lppFilter !== "ALL" && String(bay.lpp) !== state.lppFilter) {
@@ -846,16 +1038,23 @@ function ensureBayVisibleInFilters(bay) {
     });
     relaxed.push("All durations");
   }
-  if (state.freePrimeOnly) {
-    const cls = classifyBay(bay, Date.now(), {
-      displayMode: state.displayMode,
-      waitWindow: state.waitWindow,
-    });
-    if (cls.tier !== "free" && cls.tier !== "prime") {
-      state.freePrimeOnly = false;
-      document.getElementById("freePrimeBtn").classList.remove("active");
-      relaxed.push("All statuses");
-    }
+  const cls = classifyBay(bay, Date.now(), {
+    displayMode: state.displayMode,
+    waitWindow: state.waitWindow,
+    topupGrace: state.topupGrace,
+  });
+  if (state.freePrimeOnly && cls.tier !== "free" && cls.tier !== "prime") {
+    state.freePrimeOnly = false;
+    const fpBtn = document.getElementById("freePrimeBtn");
+    if (fpBtn) fpBtn.classList.remove("active");
+    relaxed.push("All statuses");
+  }
+  if (state.hideTopup && cls.tier === "topup") {
+    state.hideTopup = false;
+    savePrefs();
+    const ht = document.getElementById("prefHideTopup");
+    if (ht) ht.checked = false;
+    relaxed.push("Top-up shown");
   }
   if (relaxed.length > 0) {
     showToast(`Filters widened (${relaxed.join(", ")}) to show Bay ${bay.id}`);
@@ -876,31 +1075,46 @@ function jumpToQuery(rawQuery) {
   const cls = classifyBay(match, Date.now(), {
     displayMode: state.displayMode,
     waitWindow: state.waitWindow,
+    topupGrace: state.topupGrace,
   });
   openDetailSheet(match, cls);
+}
+
+function restartAutoRefreshTimer() {
+  if (state.pollTimerId) {
+    clearInterval(state.pollTimerId);
+    state.pollTimerId = null;
+  }
+  if (state.refreshSec > 0) {
+    state.pollTimerId = setInterval(() => {
+      if (document.hidden) return;
+      loadData(true);
+    }, state.refreshSec * 1000);
+  }
 }
 
 /* ============================================================================
    7. EVENT LISTENERS & LIFECYCLE
    ============================================================================ */
-document.getElementById("refreshBtn").addEventListener("click", () => {
+onId("refreshBtn", "click", () => {
   if (state.isFetching) return;
   loadData(true);
   showToast("Refreshing latest DATA.GOV.HK occupancy…");
 });
 
-document.getElementById("baySearchForm").addEventListener("submit", (e) => {
+onId("baySearchForm", "submit", (e) => {
   e.preventDefault();
-  jumpToQuery(document.getElementById("baySearchInput").value);
+  const inp = document.getElementById("baySearchInput");
+  if (inp) jumpToQuery(inp.value);
 });
 
-document.getElementById("jumpHvBtn").addEventListener("click", () => {
+onId("jumpHvBtn", "click", () => {
   closeOverlays();
   map.setView([22.2736, 114.1842], 17, { animate: true });
   showToast("Centered on Happy Valley / Causeway Bay");
 });
 
-document.getElementById("jump568Btn").addEventListener("click", () => {
+onId("jump568Btn", "click", () => {
   map.setView([22.268132, 114.130187], 19, { animate: true });
   const b568 = state.index.byId.get("568A") || state.index.byId.get("568B");
   if (b568) {
@@ -910,6 +1124,7 @@ document.getElementById("jump568Btn").addEventListener("click", () => {
       classifyBay(b568, Date.now(), {
         displayMode: state.displayMode,
         waitWindow: state.waitWindow,
+        topupGrace: state.topupGrace,
       })
     );
   } else {
@@ -917,35 +1132,67 @@ document.getElementById("jump568Btn").addEventListener("click", () => {
   }
 });
 
-document.getElementById("settingsBtn").addEventListener("click", openSettingsModal);
-document.getElementById("cancelModalBtn").addEventListener("click", closeOverlays);
-document.getElementById("closeSheetBtn").addEventListener("click", closeOverlays);
-backdrop.addEventListener("click", closeOverlays);
+onId("settingsBtn", "click", openSettingsModal);
+onId("closeSettingsBtn", "click", closeOverlays);
+onId("closeSheetBtn", "click", closeOverlays);
+if (backdrop) backdrop.addEventListener("click", closeOverlays);
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     closeOverlays();
   } else if (e.key === "/" && document.activeElement?.tagName !== "INPUT") {
     e.preventDefault();
-    document.getElementById("baySearchInput").focus();
+    const inp = document.getElementById("baySearchInput");
+    if (inp) inp.focus();
   }
 });
 
-document.getElementById("saveProxyBtn").addEventListener("click", () => {
-  const raw = document.getElementById("proxyUrlInput").value.trim();
-  if (raw && !/^https?:\/\//i.test(raw)) {
-    showToast("URL must start with https://");
-    return;
-  }
-  state.proxyUrl = raw;
+onId("prefDisplayMode", "change", (e) => {
+  state.displayMode = e.target.value;
+  savePrefs();
+  scheduleRender();
+});
+
+onId("prefRefreshSec", "change", (e) => {
+  state.refreshSec = Number(e.target.value);
+  savePrefs();
+  restartAutoRefreshTimer();
+  showToast(state.refreshSec > 0 ? `Auto-refresh: every ${state.refreshSec}s` : "Auto-refresh: manual only");
+});
+
+onId("prefTopupGrace", "change", (e) => {
+  state.topupGrace = Number(e.target.value);
+  savePrefs();
+  scheduleRender();
+});
+
+onId("prefStartArea", "change", (e) => {
+  state.startArea = e.target.value;
+  savePrefs();
+  showToast("Startup area saved");
+});
+
+onId("prefHideTopup", "change", (e) => {
+  state.hideTopup = Boolean(e.target.checked);
+  savePrefs();
+  scheduleRender();
+});
+
+onId("clearCacheBtn", "click", async () => {
+  await idbDelete("spaces_v2");
+  state.directSpaceCache = null;
+  state.directSpaceExpiresAt = 0;
+  state.directOccMap = null;
+  state.directOccExpiresAt = 0;
   state.netlifyApiStatus = "unknown";
-  safeSetStorage("parking_easy_proxy_url", raw);
+  state.feedUpdatedAt = null;
+  state.tracker.clear();
   closeOverlays();
-  state.demoMode = false;
+  showToast("Cache cleared — reconnecting live feed…");
   loadData(true);
 });
 
-document.getElementById("vehicleSelect").addEventListener("change", (e) => {
+onId("vehicleSelect", "change", (e) => {
   state.vehicleType = e.target.value;
   if (state.demoMode) {
     scheduleRender();
@@ -954,7 +1201,7 @@ document.getElementById("vehicleSelect").addEventListener("change", (e) => {
     } else if (state.vehicleType === "C") {
       map.setView([22.2806, 114.1800], 17, { animate: true });
     }
-  } else if (state.proxyUrl || state.netlifyApiStatus === "available") {
+  } else if (state.netlifyApiStatus === "available") {
     loadData(false);
   } else {
     scheduleRender();
@@ -970,22 +1217,23 @@ document.querySelectorAll(".lpp-chip").forEach((btn) => {
   });
 });
 
-document.getElementById("freePrimeBtn").addEventListener("click", (e) => {
+onId("freePrimeBtn", "click", (e) => {
   state.freePrimeOnly = !state.freePrimeOnly;
   e.currentTarget.classList.toggle("active", state.freePrimeOnly);
   scheduleRender();
 });
 
-document.getElementById("waitSlider").addEventListener("input", (e) => {
+onId("waitSlider", "input", (e) => {
   state.waitWindow = parseInt(e.target.value, 10);
-  document.getElementById("waitReadout").textContent = `≤ ${state.waitWindow}m before limit`;
+  const ro = document.getElementById("waitReadout");
+  if (ro) ro.textContent = `≤ ${state.waitWindow}m before limit`;
   scheduleRender();
 });
 
-document.getElementById("zoomInBtn").addEventListener("click", () => map.zoomIn());
-document.getElementById("zoomOutBtn").addEventListener("click", () => map.zoomOut());
+onId("zoomInBtn", "click", () => map.zoomIn());
+onId("zoomOutBtn", "click", () => map.zoomOut());
 
-document.getElementById("locateBtn").addEventListener("click", (e) => {
+onId("locateBtn", "click", (e) => {
   const btn = e.currentTarget;
   if (!navigator.geolocation) {
     showToast("GPS not supported on this browser");
@@ -1020,20 +1268,20 @@ document.getElementById("locateBtn").addEventListener("click", (e) => {
 
 map.on("moveend zoomend", scheduleLiveReload);
 
-// Battery-friendly visibility-aware polling (fixed 60s forceRefresh!)
+// Auto-recover when network comes back or tab returns to foreground
+window.addEventListener("online", () => {
+  loadData(true);
+});
+
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && !state.demoMode && Date.now() - state.lastUpdatedMs >= 55000) {
+  if (!document.hidden && (state.demoMode || (state.refreshSec > 0 && Date.now() - state.lastUpdatedMs >= Math.max(30000, (state.refreshSec - 5) * 1000)))) {
     loadData(true);
   }
 });
 
 updateClock();
 setInterval(updateClock, 30000);
-setInterval(() => {
-  if (document.hidden) return;
-  if (!state.demoMode) loadData(true);
-  else scheduleRender();
-}, 60000);
+restartAutoRefreshTimer();
 
 // Expose read-only diagnostic hook for automated testing
 window.__PARKING_EASY_DEBUG__ = () => ({
@@ -1046,7 +1294,38 @@ window.__PARKING_EASY_DEBUG__ = () => ({
   zoom: map.getZoom(),
   waitWindow: state.waitWindow,
   displayMode: state.displayMode,
+  topupGrace: state.topupGrace,
+  hideTopup: state.hideTopup,
+  refreshSec: state.refreshSec,
+  feedUpdatedAt: state.feedUpdatedAt,
+  lastUpdatedMs: state.lastUpdatedMs,
+  netlifyApiStatus: state.netlifyApiStatus,
+  dataSourceLabel: state.dataSourceLabel,
 });
+
+// Optional silent GPS centering if user chose "My GPS Location" as startup area
+if (state.startArea === "gps" && navigator.geolocation) {
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      const { latitude, longitude } = pos.coords;
+      if (userGpsMarker) map.removeLayer(userGpsMarker);
+      userGpsMarker = L.marker([latitude, longitude], {
+        icon: L.divIcon({
+          className: "bay-marker-wrap",
+          html: '<div class="gps-dot"></div>',
+          iconSize: [14, 14],
+          iconAnchor: [7, 7],
+        }),
+        interactive: false,
+      }).addTo(map);
+      map.setView([latitude, longitude], 17, { animate: false });
+    },
+    () => {
+      /* keep default Happy Valley view */
+    },
+    { enableHighAccuracy: true, timeout: 6000 }
+  );
+}
 
 // Initial load
 loadData(false);
