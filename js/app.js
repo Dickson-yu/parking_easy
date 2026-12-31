@@ -135,47 +135,36 @@ const map = L.map("map", {
   preferCanvas: true,
 });
 
-function addEsriPositronLayer() {
-  return L.tileLayer(
-    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
-    {
-      maxNativeZoom: 18,
-      maxZoom: 20,
-      className: "positron-styled-tiles",
-      attribution: "&copy; Esri · DATA.GOV.HK",
-    }
-  ).addTo(map);
+function addOsmPositronLayer() {
+  return L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxNativeZoom: 19,
+    maxZoom: 20,
+    className: "positron-styled-tiles",
+    attribution: "&copy; OpenStreetMap · DATA.GOV.HK",
+  }).addTo(map);
 }
 
-const isHostedOrigin =
-  window.location.protocol === "https:" &&
-  window.location.hostname &&
-  window.location.hostname !== "localhost" &&
-  !window.location.hostname.includes("googleusercontent");
+// Keyless Positron-styled Esri Street Map (full HK EN+TC street labels) with automatic OSM fallback
+const baseTileLayer = L.tileLayer(
+  "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+  {
+    maxNativeZoom: 19,
+    maxZoom: 20,
+    className: "positron-styled-tiles",
+    attribution: "&copy; Esri · DATA.GOV.HK",
+  }
+).addTo(map);
 
-if (isHostedOrigin) {
-  const cartoHost = ["basemaps", "cartocdn", "com"].join(".");
-  const positronLayer = L.tileLayer(
-    `https://{s}.${cartoHost}/light_all/{z}/{x}/{y}{r}.png`,
-    {
-      subdomains: "abcd",
-      maxZoom: 20,
-      attribution: "&copy; OpenStreetMap &copy; CARTO · DATA.GOV.HK",
-    }
-  ).addTo(map);
-  let fallbackActivated = false;
-  let tileErrorCount = 0;
-  positronLayer.on("tileerror", () => {
-    tileErrorCount++;
-    if (!fallbackActivated && tileErrorCount >= 3) {
-      fallbackActivated = true;
-      map.removeLayer(positronLayer);
-      addEsriPositronLayer();
-    }
-  });
-} else {
-  addEsriPositronLayer();
-}
+let osmFallbackActivated = false;
+let baseTileErrorCount = 0;
+baseTileLayer.on("tileerror", () => {
+  baseTileErrorCount++;
+  if (!osmFallbackActivated && baseTileErrorCount >= 3) {
+    osmFallbackActivated = true;
+    map.removeLayer(baseTileLayer);
+    addOsmPositronLayer();
+  }
+});
 
 const markerLayer = L.layerGroup().addTo(map);
 let userGpsMarker = null;
