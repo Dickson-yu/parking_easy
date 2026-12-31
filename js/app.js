@@ -1,4 +1,5 @@
 import {
+  BayStabilityTracker,
   OPERATING_SCHEDULES,
   SpatialBayIndex,
   PixelCollisionHash,
@@ -6,6 +7,7 @@ import {
   buildDemoBays,
   classifyBay,
   formatDuration,
+  formatHktFull,
   formatRate,
   formatTitleCase,
   getHktParts,
@@ -109,7 +111,11 @@ const state = {
   directSpaceExpiresAt: 0,
   directOccMap: null,
   directOccExpiresAt: 0,
-  displayMode: "time", // "time" | "elapsed"
+  occEtag: null,
+  feedUpdatedAt: null,
+  demoAnchorMs: Date.now(),
+  tracker: new BayStabilityTracker(),
+  displayMode: "both", // Always show parked HH:MM + elapsed duration together
   waitWindow: 20,
   vehicleType: "A",
   lppFilter: "ALL",
@@ -235,15 +241,26 @@ async function fetchDirectLiveData(signal, forceOccRefresh = false) {
 
   // 3. Fetch live occupancy CSV when forced or expired (50s TTL prevents 60s drift!)
   if (forceOccRefresh || !state.directOccMap || now >= state.directOccExpiresAt) {
-    const bust = forceOccRefresh ? `?_t=${Math.floor(now / 15000)}` : "";
+    const reqHeaders = {};
+    if (state.occEtag && state.directOccMap) {
+      reqHeaders["If-None-Match"] = state.occEtag;
+    }
     tasks.push(
-      fetch(DIRECT_OCC_URL + bust, { signal, cache: "no-cache" })
-        .then((r) => {
+      fetch(DIRECT_OCC_URL, { signal, cache: "no-cache", headers: reqHeaders })
+        .then(async (r) => {
+          if (r.status === 304) {
+            state.directOccExpiresAt = Date.now() + OCC_CACHE_TTL_MS;
+            return;
+          }
           if (!r.ok) throw new Error(`Occupancy CSV HTTP ${r.status}`);
-          return r.text();
-        })
-        .then((text) => {
-          state.directOccMap = parseOccupancyCsv(text);
+          const etag = r.headers.get("etag");
+          const lastMod = r.headers.get("last-modified");
+          if (etag) state.occEtag = etag;
+          if (lastMod) {
+            const ms = Date.parse(lastMod);
+            if (Number.isFinite(ms)) state.feedUpdatedAt = ms;
+          }
+          state.directOccMap = parseOccupancyCsv(await r.text());
           state.directOccExpiresAt = Date.now() + OCC_CACHE_TTL_MS;
         })
     );
@@ -262,6 +279,12 @@ async function fetchDirectLiveData(signal, forceOccRefresh = false) {
   }
 }
 
+function formatFeedSuffix(feedTs) {
+  if (!feedTs || !Number.isFinite(feedTs)) return "";
+  const p = getHktParts(feedTs);
+  return ` · TD ${pad2(p.hour)}:${pad2(p.minute)}`;
+}
+
 function setRefreshingUi(active) {
   state.isFetching = active;
   const btn = document.getElementById("refreshBtn");
@@ -272,7 +295,11 @@ async function loadData(forceRefresh = false) {
   const nowMs = Date.now();
 
   if (state.demoMode) {
-    state.index.rebuild(buildDemoBays(nowMs));
+    // Keep Demo arrival times anchored to demoAnchorMs so refreshing doesn't shift HH:MM forward!
+    if (state.index.bays.length === 0 || !state.demoAnchorMs) {
+      state.demoAnchorMs = nowMs;
+    }
+    state.index.rebuild(buildDemoBays(state.demoAnchorMs));
     state.lastUpdatedMs = nowMs;
     updateStatusHeader("Demo · Happy Valley & Pole 568", true);
     scheduleRender();
@@ -289,9 +316,11 @@ async function loadData(forceRefresh = false) {
     if (state.proxyUrl) {
       updateStatusHeader("Syncing Proxy…", false);
       const data = await fetchFromProxy(state.proxyUrl, signal);
+      state.tracker.observe(data.bays, Date.now());
+      if (Number.isFinite(data.feedUpdatedAt)) state.feedUpdatedAt = data.feedUpdatedAt;
       state.index.rebuild(data.bays);
       state.lastUpdatedMs = Date.now();
-      updateStatusHeader(`Live Proxy · ${data.bays.length} bays`, false);
+      updateStatusHeader(`Live Proxy · ${data.bays.length} bays${formatFeedSuffix(data.feedUpdatedAt)}`, false);
       scheduleRender();
       return;
     }
@@ -308,9 +337,11 @@ async function loadData(forceRefresh = false) {
         updateStatusHeader("Syncing Edge Live…", false);
         const data = await fetchFromProxy(window.location.origin, signal);
         state.netlifyApiStatus = "available";
+        state.tracker.observe(data.bays, Date.now());
+        if (Number.isFinite(data.feedUpdatedAt)) state.feedUpdatedAt = data.feedUpdatedAt;
         state.index.rebuild(data.bays);
         state.lastUpdatedMs = Date.now();
-        updateStatusHeader(`Live Edge · ${data.bays.length} bays`, false);
+        updateStatusHeader(`Live Edge · ${data.bays.length} bays${formatFeedSuffix(data.feedUpdatedAt)}`, false);
         scheduleRender();
         return;
       } catch (apiErr) {
@@ -323,15 +354,16 @@ async function loadData(forceRefresh = false) {
     // Priority 3: Direct Live DATA.GOV.HK CSV (with IndexedDB 24h space cache)
     updateStatusHeader(state.directSpaceCache ? "Refreshing Live…" : "Loading HK Meters…", false);
     await fetchDirectLiveData(signal, forceRefresh);
+    state.tracker.observe(state.index.bays, Date.now());
     state.lastUpdatedMs = Date.now();
-    updateStatusHeader(`Live · ${state.index.bays.length.toLocaleString()} HK bays`, false);
+    updateStatusHeader(`Live · ${state.index.bays.length.toLocaleString()} HK bays${formatFeedSuffix(state.feedUpdatedAt)}`, false);
     scheduleRender();
   } catch (err) {
     if (err && err.name === "AbortError") return;
     // Priority 4: Graceful Demo Fallback
     state.demoMode = true;
-    syncDemoButton();
-    state.index.rebuild(buildDemoBays(Date.now()));
+    state.demoAnchorMs = Date.now();
+    state.index.rebuild(buildDemoBays(state.demoAnchorMs));
     state.lastUpdatedMs = Date.now();
     updateStatusHeader("Offline · Demo Mode", true);
     scheduleRender();
@@ -476,7 +508,7 @@ function renderBayPillsDiffed(items) {
     return (TIER_PRIORITY[b.cls.tier] || 0) - (TIER_PRIORITY[a.cls.tier] || 0);
   });
 
-  const collider = new PixelCollisionHash(44, 23);
+  const collider = new PixelCollisionHash(52, 33);
   const nextIds = new Set();
   let renderedCount = 0;
 
@@ -493,6 +525,14 @@ function renderBayPillsDiffed(items) {
     renderedCount++;
     nextIds.add(bay.id);
 
+    const resetNote = state.tracker.getNote(bay.id);
+    const hasReset = Boolean(resetNote);
+    const subText = cls.subText || "";
+    const isTwoLine = Boolean(subText);
+    const pillClass = `bay-pill status-${cls.tier}${isTwoLine ? " two-line" : ""}${isSelected ? " selected" : ""}${hasReset ? " has-reset" : ""}`;
+    const pillHtml = isTwoLine
+      ? `<span class="pill-main">${escapeHtml(cls.pillText)}</span><span class="pill-sub">${escapeHtml(subText)}</span>`
+      : escapeHtml(cls.pillText);
     const zIndex = isSelected ? 900 : TIER_PRIORITY[cls.tier] || 100;
     const existing = bayMarkerPool.get(bay.id);
 
@@ -504,20 +544,24 @@ function renderBayPillsDiffed(items) {
         pill &&
         (existing.tier !== cls.tier ||
           existing.pillText !== cls.pillText ||
+          existing.subText !== subText ||
           existing.dx !== placement.dx ||
           existing.dy !== placement.dy ||
-          existing.selected !== isSelected)
+          existing.selected !== isSelected ||
+          existing.hasReset !== hasReset)
       ) {
-        pill.className = `bay-pill status-${cls.tier}${isSelected ? " selected" : ""}`;
-        pill.textContent = cls.pillText;
+        pill.className = pillClass;
+        pill.innerHTML = pillHtml;
         pill.style.marginLeft = `${placement.dx}px`;
         pill.style.marginTop = `${placement.dy}px`;
         existing.marker.setZIndexOffset(zIndex);
         existing.tier = cls.tier;
         existing.pillText = cls.pillText;
+        existing.subText = subText;
         existing.dx = placement.dx;
         existing.dy = placement.dy;
         existing.selected = isSelected;
+        existing.hasReset = hasReset;
       }
       // Update click closure reference to freshest bay/cls
       existing.bay = bay;
@@ -525,7 +569,7 @@ function renderBayPillsDiffed(items) {
     } else {
       const icon = L.divIcon({
         className: "bay-marker-wrap",
-        html: `<div class="bay-pill status-${cls.tier}${isSelected ? " selected" : ""}" style="margin-left:${placement.dx}px;margin-top:${placement.dy}px">${escapeHtml(cls.pillText)}</div>`,
+        html: `<div class="${pillClass}" style="margin-left:${placement.dx}px;margin-top:${placement.dy}px">${pillHtml}</div>`,
         iconSize: [0, 0],
         iconAnchor: [0, 0],
       });
@@ -541,9 +585,11 @@ function renderBayPillsDiffed(items) {
         cls,
         tier: cls.tier,
         pillText: cls.pillText,
+        subText,
         dx: placement.dx,
         dy: placement.dy,
         selected: isSelected,
+        hasReset,
       };
       marker.on("click", () => openDetailSheet(entry.bay, entry.cls));
       marker.addTo(markerLayer);
@@ -657,6 +703,27 @@ function populateDetailSheet(bay, cls) {
   const sec = bay.sectionTc || formatTitleCase(bay.section);
   document.getElementById("sheetSub").textContent = `${bay.streetTc ? bay.streetTc + " · " : ""}${sec ? sec + " · " : ""}Bay ${bay.id} (${vtNames[bay.vt] || bay.vt})`;
 
+  const noteEl = document.getElementById("sheetAccuracyNote");
+  const notes = [];
+  if (cls.batchReset) {
+    notes.push("Overnight daily reset by TD (~06:00/07:00 AM) — car likely parked earlier.");
+  }
+  const resetInfo = state.tracker.getNote(bay.id);
+  if (resetInfo && resetInfo.originChangedTs !== null) {
+    const hktNow = getHktParts(Date.now());
+    const originStr = formatHktFull(resetInfo.originChangedTs, hktNow);
+    notes.push(
+      `Sensor timestamp jumped ${resetInfo.resetCount}× while still occupied (earliest seen: ${originStr}).`
+    );
+  }
+  if (notes.length > 0) {
+    noteEl.textContent = notes.join(" ");
+    noteEl.hidden = false;
+  } else {
+    noteEl.textContent = "";
+    noteEl.hidden = true;
+  }
+
   document.getElementById("sheetArrival").textContent = cls.arrivalHkt;
   document.getElementById("sheetElapsed").textContent =
     cls.elapsedMin !== null
@@ -669,6 +736,9 @@ function populateDetailSheet(bay, cls) {
 
   const sched = OPERATING_SCHEDULES[bay.op];
   document.getElementById("sheetHours").textContent = sched ? sched.label : `Period ${bay.op}`;
+
+  const sheetUpd = document.getElementById("sheetLastUpdated");
+  if (sheetUpd) sheetUpd.textContent = formatLastUpdatedText();
 
   document.getElementById("sheetNavLink").href =
     `https://www.google.com/maps/search/?api=1&query=${bay.lat},${bay.lng}`;
@@ -702,15 +772,56 @@ function showToast(msg) {
   toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
 }
 
+function formatHktTimeWithSeconds(epochMs) {
+  const p = getHktParts(epochMs);
+  const s = new Date(epochMs + 28800000).getUTCSeconds();
+  return `${pad2(p.hour)}:${pad2(p.minute)}:${pad2(s)} HKT`;
+}
+
+function formatLastUpdatedText() {
+  if (state.demoMode) {
+    return `Last updated: ${formatHktTimeWithSeconds(state.demoAnchorMs || Date.now())} (Demo)`;
+  }
+  if (Number.isFinite(state.feedUpdatedAt)) {
+    return `Last updated: ${formatHktTimeWithSeconds(state.feedUpdatedAt)} (DATA.GOV.HK)`;
+  }
+  if (state.lastUpdatedMs) {
+    return `Last updated: ${formatHktTimeWithSeconds(state.lastUpdatedMs)}`;
+  }
+  return "Last updated: —";
+}
+
+function updateLastUpdatedDisplay() {
+  const el = document.getElementById("lastUpdateMeta");
+  if (el) el.textContent = formatLastUpdatedText();
+
+  const btnLbl = document.getElementById("refreshTimeLabel");
+  if (btnLbl) {
+    const refTs = state.demoMode
+      ? state.demoAnchorMs || state.lastUpdatedMs
+      : Number.isFinite(state.feedUpdatedAt)
+      ? state.feedUpdatedAt
+      : state.lastUpdatedMs;
+    if (refTs) {
+      const p = getHktParts(refTs);
+      btnLbl.textContent = `${pad2(p.hour)}:${pad2(p.minute)}`;
+    } else {
+      btnLbl.textContent = "--:--";
+    }
+  }
+}
+
 function updateStatusHeader(text, isDemo) {
   document.getElementById("statusLabel").textContent = text;
   document.getElementById("statusDot").classList.toggle("demo", isDemo);
+  updateLastUpdatedDisplay();
 }
 
 function updateClock() {
   const p = getHktParts(Date.now());
   document.getElementById("hktClock").textContent = `· ${pad2(p.hour)}:${pad2(p.minute)} HKT`;
   document.getElementById("phBadge").classList.toggle("show", p.isHoliday);
+  updateLastUpdatedDisplay();
 }
 
 function escapeHtml(str) {
@@ -719,13 +830,6 @@ function escapeHtml(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
-}
-
-function syncDemoButton() {
-  const btn = document.getElementById("toggleDemoBtn");
-  btn.textContent = state.demoMode ? "Demo" : "Live";
-  btn.classList.toggle("demo-on", state.demoMode);
-  btn.classList.toggle("active", !state.demoMode);
 }
 
 function ensureBayVisibleInFilters(bay) {
@@ -779,23 +883,10 @@ function jumpToQuery(rawQuery) {
 /* ============================================================================
    7. EVENT LISTENERS & LIFECYCLE
    ============================================================================ */
-document.getElementById("toggleDisplayBtn").addEventListener("click", (e) => {
-  state.displayMode = state.displayMode === "time" ? "elapsed" : "time";
-  e.currentTarget.textContent = state.displayMode === "time" ? "HH:MM" : "1h 45m";
-  e.currentTarget.classList.toggle("active", state.displayMode === "elapsed");
-  scheduleRender();
-});
-
-document.getElementById("toggleDemoBtn").addEventListener("click", () => {
-  state.demoMode = !state.demoMode;
-  syncDemoButton();
-  loadData(true);
-});
-
 document.getElementById("refreshBtn").addEventListener("click", () => {
   if (state.isFetching) return;
   loadData(true);
-  showToast(state.demoMode ? "Refreshed demo timers" : "Syncing latest DATA.GOV.HK occupancy…");
+  showToast("Refreshing latest DATA.GOV.HK occupancy…");
 });
 
 document.getElementById("baySearchForm").addEventListener("submit", (e) => {
@@ -851,7 +942,6 @@ document.getElementById("saveProxyBtn").addEventListener("click", () => {
   safeSetStorage("parking_easy_proxy_url", raw);
   closeOverlays();
   state.demoMode = false;
-  syncDemoButton();
   loadData(true);
 });
 

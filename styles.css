@@ -277,8 +277,13 @@ html, body {
 .icon-btn:active {
   transform: scale(0.95);
 }
-.icon-btn.spinning svg {
+.icon-btn.spinning svg,
+.refresh-pill.spinning svg {
   animation: spin 0.7s linear infinite;
+}
+.refresh-pill {
+  gap: 5px;
+  padding: 6px 10px;
 }
 @keyframes spin {
   from { transform: rotate(0deg); }
@@ -389,7 +394,7 @@ html, body {
 .map-fab-stack {
   position: absolute;
   right: 12px;
-  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 162px);
+  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 252px);
   z-index: 480;
   display: flex;
   flex-direction: column;
@@ -425,12 +430,12 @@ html, body {
   border-color: var(--free-bg);
 }
 
-/* Bottom control dock */
+/* Bottom control dock (raised to clear Powered by Netlify badge) */
 .bottom-dock {
   position: absolute;
   left: 10px;
   right: 10px;
-  bottom: max(12px, env(safe-area-inset-bottom));
+  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 64px);
   z-index: 500;
   max-width: 580px;
   margin: 0 auto;
@@ -596,6 +601,26 @@ input[type="range"].wait-slider::-moz-range-thumb {
   user-select: none;
   will-change: transform;
 }
+.bay-pill.two-line {
+  flex-direction: column;
+  height: auto;
+  min-height: 29px;
+  min-width: 46px;
+  padding: 2px 7px;
+  border-radius: 10px;
+  line-height: 1.08;
+  gap: 1px;
+}
+.bay-pill .pill-main {
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.bay-pill .pill-sub {
+  font-size: 8.5px;
+  font-weight: 600;
+  opacity: 0.9;
+  letter-spacing: -0.01em;
+}
 .bay-pill:hover {
   transform: translate(-50%, -50%) scale(1.12);
   z-index: 999 !important;
@@ -726,7 +751,7 @@ input[type="range"].wait-slider::-moz-range-thumb {
   position: absolute;
   left: 10px;
   right: 10px;
-  bottom: max(12px, env(safe-area-inset-bottom));
+  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 64px);
   max-width: 580px;
   margin: 0 auto;
   background: var(--surface);
@@ -779,6 +804,41 @@ input[type="range"].wait-slider::-moz-range-thumb {
 .status-tag.offhours { background: var(--off-bg); color: var(--off-text); }
 .status-tag.nopark { background: var(--nopark-soft); color: #991B1B; }
 .status-tag.unknown { background: var(--unknown-bg); color: var(--unknown-text); }
+
+.accuracy-note {
+  background: #FEF3C7;
+  border: 1px solid #F59E0B;
+  color: #92400E;
+  border-radius: 10px;
+  padding: 7px 10px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  margin-bottom: 10px;
+}
+
+.bay-pill.has-reset {
+  box-shadow: 0 0 0 2px #F59E0B, 0 2px 5px rgba(36, 34, 32, 0.22);
+}
+
+.dock-updated,
+.sheet-updated {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  text-align: right;
+  line-height: 1.2;
+}
+
+.dock-updated {
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+}
+
+.sheet-updated {
+  text-align: left;
+  margin-bottom: 10px;
+}
 
 .detail-grid {
   display: grid;
@@ -918,5 +978,5 @@ input[type="range"].wait-slider::-moz-range-thumb {
 @media (max-width: 460px) {
   .brand-sub .hide-xs { display: none; }
   .btn-pill { padding: 5px 8px; font-size: 11.5px; }
-  .map-fab-stack { bottom: calc(max(12px, env(safe-area-inset-bottom)) + 178px); }
+  .map-fab-stack { bottom: calc(max(12px, env(safe-area-inset-bottom)) + 266px); }
 }

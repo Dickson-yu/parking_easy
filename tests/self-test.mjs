@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import {
+  BayStabilityTracker,
   HK_PUBLIC_HOLIDAYS,
   OPERATING_SCHEDULES,
   PixelCollisionHash,
@@ -12,6 +13,7 @@ import {
   formatDuration,
   formatRate,
   getHktParts,
+  isBatchResetTimestamp,
   mergeSpaceAndOccupancy,
   parseCsvLine,
   parseHktCsvTimestamp,
@@ -270,22 +272,29 @@ await test("Netlify Function /api/bays filters bbox, caches warm requests, and h
     "2729A,N,V,12/30/2026 01:30:00 PM",
   ].join("\n");
 
+  const lastModHeader = "Thu, 31 Dec 2026 09:29:30 GMT";
   const mockFetch = async (url) => {
     fetchCalls++;
     const body = url.includes("spaceinfo") ? mockSpaceCsv : mockOccCsv;
-    return new Response(body, { status: 200 });
+    const headers = url.includes("spaceinfo")
+      ? {}
+      : { etag: '"ABC123"', "last-modified": lastModHeader };
+    return new Response(body, { status: 200, headers });
   };
 
   // Query Happy Valley bbox only -> should return 2729A only (not 568A)
   const req1 = new Request("https://parking-easy.netlify.app/api/bays?minLat=22.27&maxLat=22.28&minLng=114.18&maxLng=114.19");
   const res1 = await handleBaysRequest(req1, mockFetch);
   assert.equal(res1.status, 200);
-  assert.ok(res1.headers.get("cache-control").includes("s-maxage=30"));
+  assert.ok(res1.headers.get("cache-control").includes("s-maxage=60"));
   const json1 = await res1.json();
   assert.equal(json1.totalIndexed, 2);
   assert.equal(json1.count, 1);
   assert.equal(json1.bays[0].id, "2729A");
   assert.equal(json1.bays[0].status, "V");
+  assert.equal(json1.feedUpdatedAt, Date.parse(lastModHeader));
+  assert.equal(json1.updatedAt, Date.parse(lastModHeader));
+  assert.equal(json1.feedLastModified, lastModHeader);
   assert.equal(fetchCalls, 2);
 
   // Second warm request should make ZERO additional upstream fetches
@@ -306,6 +315,77 @@ await test("Netlify Function /api/bays filters bbox, caches warm requests, and h
   const errRes = await handleBaysRequest(req1, async () => new Response("err", { status: 503 }));
   assert.equal(errRes.status, 502);
   assert.equal(errRes.headers.get("cache-control"), "no-store");
+});
+
+await test("Overnight daily batch-reset detection flags 06:00/07:00 AM HKT accurately", () => {
+  const ts0600 = hktEpoch(2026, 12, 31, 6, 0, 17);
+  const ts0700 = hktEpoch(2026, 12, 31, 7, 0, 20);
+  const ts0601 = hktEpoch(2026, 12, 31, 6, 1, 0);
+  const ts1800 = hktEpoch(2026, 12, 31, 18, 0, 0);
+  const now = hktEpoch(2026, 12, 31, 17, 30, 0);
+
+  assert.equal(isBatchResetTimestamp(ts0600), true);
+  assert.equal(isBatchResetTimestamp(ts0700), true);
+  assert.equal(isBatchResetTimestamp(ts0601), false);
+  assert.equal(isBatchResetTimestamp(ts1800), false);
+  assert.equal(isBatchResetTimestamp(null), false);
+
+  const cls = classifyBay(
+    { id: "568A", op: "D", lpp: 120, meterStatus: "N", status: "O", changedTs: ts0600 },
+    now,
+    { displayMode: "time" }
+  );
+  assert.equal(cls.batchReset, true);
+  assert.equal(cls.pillText, "06:00*");
+  assert.equal(cls.tier, "topup");
+  assert.ok(cls.statusLabel.includes("TD Daily Reset"));
+
+  const clsElapsed = classifyBay(
+    { id: "568A", op: "D", lpp: 120, meterStatus: "N", status: "O", changedTs: ts0600 },
+    now,
+    { displayMode: "elapsed" }
+  );
+  assert.equal(clsElapsed.pillText, "Ovn.*");
+
+  const clsBoth = classifyBay(
+    { id: "568B", op: "D", lpp: 120, meterStatus: "N", status: "O", changedTs: hktEpoch(2026, 12, 31, 15, 25, 0) },
+    now,
+    { displayMode: "both" }
+  );
+  assert.equal(clsBoth.pillText, "15:25");
+  assert.equal(clsBoth.subText, "2h 5m");
+});
+
+await test("BayStabilityTracker distinguishes silent O->O resets from clean O->V->O turnover", () => {
+  const tracker = new BayStabilityTracker();
+  const t0 = hktEpoch(2026, 12, 31, 14, 0);
+  const t1 = hktEpoch(2026, 12, 31, 14, 15);
+  const t2 = hktEpoch(2026, 12, 31, 14, 25);
+  const t3 = hktEpoch(2026, 12, 31, 14, 30);
+
+  // Initial observation
+  tracker.observe([{ id: "568A", status: "O", changedTs: t0 }], t0);
+  assert.equal(tracker.getNote("568A"), null);
+
+  // Unchanged refresh -> still no reset
+  tracker.observe([{ id: "568A", status: "O", changedTs: t0 }], t0 + 60000);
+  assert.equal(tracker.getNote("568A"), null);
+
+  // Silent O -> O timestamp jump #1
+  tracker.observe([{ id: "568A", status: "O", changedTs: t1 }], t1);
+  let note = tracker.getNote("568A");
+  assert.equal(note.resetCount, 1);
+  assert.equal(note.originChangedTs, t0);
+
+  // Silent O -> O timestamp jump #2 preserves earliest originChangedTs
+  tracker.observe([{ id: "568A", status: "O", changedTs: t2 }], t2);
+  note = tracker.getNote("568A");
+  assert.equal(note.resetCount, 2);
+  assert.equal(note.originChangedTs, t0);
+
+  // Clean transition O -> V clears the reset warning
+  tracker.observe([{ id: "568A", status: "V", changedTs: t3 }], t3);
+  assert.equal(tracker.getNote("568A"), null);
 });
 
 /* ============================================================================

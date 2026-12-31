@@ -11,13 +11,23 @@ const DIRECT_OCC_URL =
   "https://resource.data.one.gov.hk/td/psiparkingspaces/occupancystatus/occupancystatus.csv";
 
 const SPACE_TTL_MS = 12 * 60 * 60 * 1000; // 12h warm container cache
-const OCC_TTL_MS = 30 * 1000; // 30s occupancy cache
+const OCC_TTL_MS = 55 * 1000; // Align closely with DATA.GOV.HK s-maxage=60
 
 let cachedSpaces = null;
 let spaceExpiresAt = 0;
 let occExpiresAt = 0;
+let occEtag = null;
+let occLastModified = null;
+let occLastModifiedRaw = null;
+let lastFeedNotModified = false;
 let spatialIndex = new SpatialBayIndex();
 let inflightRefresh = null;
+
+function parseHttpDateMs(val) {
+  if (!val) return null;
+  const ms = Date.parse(val);
+  return Number.isFinite(ms) ? ms : null;
+}
 
 async function ensureFreshIndex(fetchImpl = fetch) {
   const now = Date.now();
@@ -37,6 +47,7 @@ async function ensureFreshIndex(fetchImpl = fetch) {
     const tasks = [];
     let newSpaces = null;
     let newOccMap = null;
+    let occWas304 = false;
 
     if (needSpaces) {
       tasks.push(
@@ -48,9 +59,24 @@ async function ensureFreshIndex(fetchImpl = fetch) {
     }
 
     if (needOcc) {
+      const reqHeaders = {};
+      if (occEtag && !needSpaces && spatialIndex.bays.length > 0) {
+        reqHeaders["If-None-Match"] = occEtag;
+      }
       tasks.push(
-        fetchImpl(DIRECT_OCC_URL).then(async (r) => {
+        fetchImpl(DIRECT_OCC_URL, { headers: reqHeaders }).then(async (r) => {
+          if (r.status === 304) {
+            occWas304 = true;
+            return;
+          }
           if (!r.ok) throw new Error(`Occupancy CSV HTTP ${r.status}`);
+          const etag = r.headers.get("etag");
+          const lastModRaw = r.headers.get("last-modified");
+          if (etag) occEtag = etag;
+          if (lastModRaw) {
+            occLastModifiedRaw = lastModRaw;
+            occLastModified = parseHttpDateMs(lastModRaw);
+          }
           newOccMap = parseOccupancyCsv(await r.text());
         })
       );
@@ -66,7 +92,8 @@ async function ensureFreshIndex(fetchImpl = fetch) {
     } else if (newOccMap) {
       spatialIndex.applyOccupancyMap(newOccMap);
     }
-    if (newOccMap) {
+    if (newOccMap || occWas304) {
+      lastFeedNotModified = occWas304;
       occExpiresAt = Date.now() + OCC_TTL_MS;
     }
   })();
@@ -83,6 +110,10 @@ export function resetCacheForTest() {
   cachedSpaces = null;
   spaceExpiresAt = 0;
   occExpiresAt = 0;
+  occEtag = null;
+  occLastModified = null;
+  occLastModifiedRaw = null;
+  lastFeedNotModified = false;
   spatialIndex = new SpatialBayIndex();
   inflightRefresh = null;
 }
@@ -91,7 +122,7 @@ export async function handleBaysRequest(request, fetchImpl = fetch) {
   const headers = {
     "Content-Type": "application/json; charset=utf-8",
     "Access-Control-Allow-Origin": "*",
-    "Cache-Control": "public, max-age=15, s-maxage=30, stale-while-revalidate=30",
+    "Cache-Control": "public, max-age=30, s-maxage=60, stale-while-revalidate=15",
   };
 
   if (request.method === "OPTIONS") {
@@ -126,7 +157,10 @@ export async function handleBaysRequest(request, fetchImpl = fetch) {
 
     return new Response(
       JSON.stringify({
-        updatedAt: Date.now(),
+        updatedAt: occLastModified || Date.now(),
+        feedUpdatedAt: occLastModified,
+        feedLastModified: occLastModifiedRaw,
+        feedNotModified: lastFeedNotModified,
         totalIndexed: index.bays.length,
         count: bays.length,
         bays,

@@ -45,18 +45,13 @@
           </div>
         </div>
         <div class="top-actions">
-          <button id="toggleDisplayBtn" class="btn-pill mono" type="button" title="Toggle Arrival Time vs Elapsed Duration">
-            HH:MM
-          </button>
-          <button id="toggleDemoBtn" class="btn-pill active" type="button" title="Switch between Live DATA.GOV.HK and Offline Demo Mode">
-            Live
-          </button>
-          <button id="refreshBtn" class="icon-btn" type="button" aria-label="Refresh Occupancy Now" title="Refresh Occupancy Now">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <button id="refreshBtn" class="btn-pill mono refresh-pill" type="button" aria-label="Refresh Occupancy Now" title="Tap to refresh DATA.GOV.HK occupancy now">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="23 4 23 10 17 10"></polyline>
               <polyline points="1 20 1 14 7 14"></polyline>
               <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
             </svg>
+            <span id="refreshTimeLabel">--:--</span>
           </button>
           <button id="settingsBtn" class="icon-btn" type="button" aria-label="Proxy Settings" title="Configure Live Proxy URL">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -135,6 +130,8 @@
           <span>60m</span>
         </div>
       </div>
+
+      <div id="lastUpdateMeta" class="dock-updated">Last updated: —</div>
     </section>
 
     <!-- Backdrop for Detail Sheet & Modal -->
@@ -150,6 +147,8 @@
         </div>
         <button id="closeSheetBtn" class="icon-btn" type="button" aria-label="Close">✕</button>
       </div>
+
+      <div id="sheetAccuracyNote" class="accuracy-note" hidden></div>
 
       <div class="detail-grid">
         <div class="detail-cell">
@@ -169,6 +168,8 @@
           <div id="sheetHours" class="val sans">—</div>
         </div>
       </div>
+
+      <div id="sheetLastUpdated" class="sheet-updated">Last updated: —</div>
 
       <div class="sheet-actions">
         <a id="sheetNavLink" class="btn-primary" href="https://www.google.com/maps" target="_blank" rel="noopener noreferrer">

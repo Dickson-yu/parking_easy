@@ -732,13 +732,14 @@ export function classifyBay(bay, nowMs, opts = {}) {
   const elapsedMin = Math.max(0, (nowMs - bay.changedTs) / 60000);
   const arrHkt = getHktParts(bay.changedTs);
   const isPrevDay = arrHkt.dayKey < hktNow.dayKey;
+  const batchReset = isBatchResetHkt(arrHkt);
+  const elapsedLabel = batchReset && elapsedMin >= 180 ? "Ovn.*" : formatDuration(elapsedMin);
+  const arrivalLabel = isPrevDay
+    ? "Yest."
+    : pad2(arrHkt.hour) + ":" + pad2(arrHkt.minute) + (batchReset ? "*" : "");
 
-  const pillText =
-    displayMode === "time"
-      ? isPrevDay
-        ? "Yest."
-        : pad2(arrHkt.hour) + ":" + pad2(arrHkt.minute)
-      : formatDuration(elapsedMin);
+  const pillText = displayMode === "elapsed" ? elapsedLabel : arrivalLabel;
+  const subText = displayMode === "both" ? elapsedLabel : "";
 
   const lpp = bay.lpp || 120;
   const primeStart = Math.max(0, lpp - waitWindow);
@@ -746,7 +747,10 @@ export function classifyBay(bay, nowMs, opts = {}) {
 
   let tier;
   let statusLabel;
-  if (elapsedMin >= primeStart && elapsedMin <= primeEnd) {
+  if (batchReset && elapsedMin > primeEnd) {
+    tier = "topup";
+    statusLabel = `Overnight · TD Daily Reset (~${pad2(arrHkt.hour)}:${pad2(arrHkt.minute)} AM)`;
+  } else if (elapsedMin >= primeStart && elapsedMin <= primeEnd) {
     tier = "prime";
     const remain = Math.round(lpp - elapsedMin);
     const limitTxt = lpp >= 60 ? `${lpp / 60}h` : `${lpp}m`;
@@ -768,10 +772,96 @@ export function classifyBay(bay, nowMs, opts = {}) {
   return {
     tier,
     pillText,
+    subText,
     statusLabel,
     elapsedMin,
     arrivalHkt: formatHktFull(bay.changedTs, hktNow),
+    batchReset,
   };
+}
+
+/**
+ * Detects Transport Department's daily overnight batch-reset spike minutes.
+ * Empirical check against 20,743 live DATA.GOV.HK meters shows 1,467+ bays
+ * reset at 06:00 AM HKT and 271+ bays reset at 07:00 AM HKT.
+ */
+export function isBatchResetHkt(hkt) {
+  return Boolean(hkt && (hkt.minsOfDay === 360 || hkt.minsOfDay === 420));
+}
+
+export function isBatchResetTimestamp(ts) {
+  if (ts === null || ts === undefined || !Number.isFinite(ts)) return false;
+  return isBatchResetHkt(getHktParts(ts));
+}
+
+/**
+ * Tracks per-bay occupancy history during a session to separate real
+ * car turnover (O -> V -> O) from silent sensor timestamp resets (O -> O
+ * with a newer OccupancyDateChanged).
+ */
+export class BayStabilityTracker {
+  constructor() {
+    this.entries = new Map(); // bayId -> { status, changedTs, originChangedTs, resetCount, lastResetAt }
+  }
+
+  observe(bays, nowMs = Date.now()) {
+    for (let i = 0, len = bays.length; i < len; i++) {
+      const b = bays[i];
+      if (!b || !b.id) continue;
+      const key = b.id.toUpperCase();
+      const prev = this.entries.get(key);
+      const ts = Number.isFinite(b.changedTs) ? b.changedTs : null;
+
+      if (!prev) {
+        this.entries.set(key, {
+          status: b.status,
+          changedTs: ts,
+          originChangedTs: ts,
+          resetCount: 0,
+          lastResetAt: null,
+        });
+        continue;
+      }
+
+      if (prev.status === b.status && b.status === "O") {
+        // Same occupied state, but sensor timestamp jumped forward >= 60s
+        if (ts !== null && prev.changedTs !== null && ts - prev.changedTs >= 60000) {
+          prev.resetCount += 1;
+          prev.lastResetAt = nowMs;
+          prev.changedTs = ts;
+          // Preserve originChangedTs so multiple flickers still show earliest seen arrival
+        } else if (ts !== null && prev.changedTs === null) {
+          prev.changedTs = ts;
+          prev.originChangedTs = ts;
+        }
+      } else if (prev.status !== b.status) {
+        // Clean state transition (e.g. O -> V or V -> O)
+        prev.status = b.status;
+        prev.changedTs = ts;
+        prev.originChangedTs = ts;
+        prev.resetCount = 0;
+        prev.lastResetAt = null;
+      } else if (ts !== prev.changedTs) {
+        prev.changedTs = ts;
+        prev.originChangedTs = ts;
+      }
+    }
+  }
+
+  getNote(bayId) {
+    if (!bayId) return null;
+    const e = this.entries.get(bayId.toUpperCase());
+    if (!e || e.resetCount === 0) return null;
+    return {
+      resetCount: e.resetCount,
+      originChangedTs: e.originChangedTs,
+      lastResetAt: e.lastResetAt,
+    };
+  }
+
+  clear() {
+    this.entries.clear();
+  }
 }
 
 /* ============================================================================
