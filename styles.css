@@ -40,6 +40,10 @@
   --unknown-border: #9CA3AF;
   --unknown-text: #4B5563;
 
+  --suspect-bg: #FFFBEB;
+  --suspect-border: #D97706;
+  --suspect-text: #92400E;
+
   --shadow-sm: 0 2px 8px rgba(36, 34, 32, 0.08);
   --shadow-md: 0 8px 24px rgba(36, 34, 32, 0.14);
   --font-sans: "Inter", "Noto Sans TC", "PingFang HK", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -491,6 +495,16 @@ html, body {
 .dot.fresh { background: var(--fresh-bg); }
 .dot.topup { background: var(--topup-border); }
 .dot.off { background: var(--off-border); }
+.dot.suspect {
+  background: var(--suspect-bg);
+  border: 1.5px dashed var(--suspect-border);
+}
+.kpi-suspect {
+  color: var(--suspect-text);
+}
+.kpi-suspect[hidden] {
+  display: none;
+}
 
 .view-hint {
   font-size: 11px;
@@ -682,6 +696,76 @@ input[type="range"].wait-slider::-moz-range-thumb {
   font-weight: 600;
 }
 
+.bay-pill.status-suspect {
+  background: var(--suspect-bg);
+  color: var(--suspect-text);
+  border: 1.5px dashed var(--suspect-border);
+  box-shadow: 0 1px 4px rgba(217, 119, 6, 0.25);
+  font-weight: 700;
+}
+
+/* Exact Curb Anchor Dot, Leader Line & Dense Dot-Only Markers */
+.bay-leader {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.bay-anchor-dot {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  border: 1.5px solid #FFFFFF;
+  box-shadow: 0 1px 3px rgba(36, 34, 32, 0.35);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.bay-dot-only {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  border: 2px solid #FFFFFF;
+  box-shadow: 0 1px 4px rgba(36, 34, 32, 0.35);
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}
+.bay-dot-only:hover,
+.bay-dot-only.selected {
+  transform: translate(-50%, -50%) scale(1.28);
+  box-shadow: 0 0 0 3px var(--enji), 0 2px 6px rgba(36, 34, 32, 0.35);
+}
+
+.tier-free { background: var(--free-bg); }
+.tier-prime { background: var(--prime-bg); }
+.tier-fresh { background: var(--fresh-bg); }
+.tier-topup { background: var(--topup-border); }
+.tier-offhours { background: var(--off-border); }
+.tier-nopark { background: var(--nopark-bg); }
+.tier-unknown { background: var(--unknown-border); }
+.tier-suspect {
+  background: var(--suspect-bg);
+  border-color: var(--suspect-border);
+}
+
+.bay-pill {
+  position: relative;
+  z-index: 2;
+}
+
 /* Street / District-level summary pill (zoomed out) */
 .street-pill {
   display: inline-flex;
@@ -753,6 +837,9 @@ input[type="range"].wait-slider::-moz-range-thumb {
   right: 10px;
   bottom: calc(max(12px, env(safe-area-inset-bottom)) + 64px);
   max-width: 580px;
+  max-height: min(74dvh, 560px);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   margin: 0 auto;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -804,6 +891,11 @@ input[type="range"].wait-slider::-moz-range-thumb {
 .status-tag.offhours { background: var(--off-bg); color: var(--off-text); }
 .status-tag.nopark { background: var(--nopark-soft); color: #991B1B; }
 .status-tag.unknown { background: var(--unknown-bg); color: var(--unknown-text); }
+.status-tag.suspect {
+  background: var(--suspect-bg);
+  color: var(--suspect-text);
+  border: 1px dashed var(--suspect-border);
+}
 
 .accuracy-note {
   background: #FEF3C7;
@@ -844,7 +936,7 @@ input[type="range"].wait-slider::-moz-range-thumb {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 
 .detail-cell {
@@ -870,6 +962,221 @@ input[type="range"].wait-slider::-moz-range-thumb {
 .detail-cell .val.sans {
   font-family: var(--font-sans);
   font-size: 12px;
+}
+
+/* Historical Turnover & Smart Nearby Redirect Cards */
+.sheet-card {
+  background: var(--bg-linen);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 11px;
+  margin-bottom: 10px;
+}
+.sheet-card[hidden] {
+  display: none;
+}
+.sheet-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ink);
+  margin-bottom: 8px;
+}
+.card-sub {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.turn-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+.turn-badge.high { background: var(--free-soft); color: #166534; }
+.turn-badge.moderate { background: var(--prime-soft); color: #92400E; }
+.turn-badge.low { background: var(--fresh-soft); color: #991B1B; }
+.turn-badge.suspect {
+  background: var(--suspect-bg);
+  color: var(--suspect-text);
+  border: 1px dashed var(--suspect-border);
+}
+.turn-badge.unknown { background: var(--unknown-bg); color: var(--unknown-text); }
+
+.stats-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.stat-pill {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 6px 6px;
+  text-align: center;
+}
+.stat-k {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--ink-muted);
+  letter-spacing: 0.04em;
+}
+.stat-v {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.25;
+}
+.stat-sub {
+  font-size: 9.5px;
+  color: var(--ink-muted);
+}
+.stats-desc {
+  font-size: 11px;
+  color: var(--ink-mid);
+  margin-bottom: 8px;
+  line-height: 1.3;
+}
+
+.dow-chart {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 5px;
+  align-items: end;
+  padding-top: 2px;
+}
+.dow-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+.dow-pct {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  line-height: 1;
+}
+.dow-track {
+  width: 100%;
+  height: 30px;
+  border-radius: 5px;
+  background: var(--surface-inset);
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+}
+.dow-fill {
+  width: 100%;
+  border-radius: 5px 5px 0 0;
+  background: #A8A095;
+  min-height: 2px;
+  transition: height 0.2s ease;
+}
+.dow-fill.high { background: var(--free-bg); }
+.dow-fill.moderate { background: var(--prime-bg); }
+.dow-fill.low { background: var(--fresh-bg); }
+.dow-lbl {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+.dow-col.today .dow-lbl,
+.dow-col.today .dow-pct {
+  color: var(--enji);
+  font-weight: 700;
+}
+.dow-col.today .dow-track {
+  outline: 1.5px solid var(--enji);
+  outline-offset: -1px;
+}
+
+.redirect-card {
+  background: #F0FDF4;
+  border-color: #BBF7D0;
+}
+.redirect-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.redirect-item {
+  background: var(--surface);
+  border: 1px solid #DCFCE7;
+  border-radius: 10px;
+  padding: 8px 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.redirect-info {
+  min-width: 0;
+  flex: 1;
+}
+.redirect-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 2px;
+}
+.redirect-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.redirect-badge.free { background: var(--free-soft); color: #166534; }
+.redirect-badge.prime { background: var(--prime-soft); color: #92400E; }
+.redirect-bay {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.redirect-meta {
+  font-size: 10.5px;
+  color: var(--ink-mid);
+  font-family: var(--font-mono);
+}
+.redirect-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.redirect-btn {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 5px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.redirect-btn:hover {
+  background: var(--surface-inset);
+}
+.redirect-go {
+  text-decoration: none;
+  background: var(--ink);
+  color: #FFFFFF;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 5px 8px;
+  border-radius: 8px;
 }
 
 .sheet-actions {

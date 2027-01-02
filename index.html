@@ -21,7 +21,7 @@
     crossorigin=""
   ></script>
 
-  <link rel="stylesheet" href="./styles.css?v=20261231c" />
+  <link rel="stylesheet" href="./styles.css?v=20270102t" />
 </head>
 <body>
   <div id="app">
@@ -71,6 +71,7 @@
 
         <button id="jumpHvBtn" class="chip" type="button" title="Jump to Happy Valley / Causeway Bay">Happy Valley</button>
         <button id="jump568Btn" class="chip" type="button" title="Jump to Pole 568 (Northcote Close / Sassoon Rd)">568A/B</button>
+        <button id="bestNearbyBtn" class="chip best-nearby-chip" type="button" title="Find best genuine Free or Due Soon bay nearby">★ Best Nearby</button>
 
         <select id="vehicleSelect" class="chip-select" aria-label="Vehicle Type">
           <option value="A" selected>Private Car</option>
@@ -85,7 +86,7 @@
         <button class="chip lpp-chip" data-lpp="30" type="button">30m</button>
 
         <button id="freePrimeBtn" class="chip prime-toggle" type="button">
-          <span class="dot free"></span>Free + Prime Only
+          <span class="dot free"></span>Free + Due Soon
         </button>
       </div>
     </header>
@@ -104,13 +105,14 @@
     </div>
 
     <!-- Bottom Tunable Wait-Time Dock -->
-    <section class="bottom-dock" aria-label="Wait-Time Window and Summary">
+    <section class="bottom-dock" aria-label="Due Soon Window and Summary">
       <div class="dock-summary">
         <div class="kpi-row">
           <span class="kpi"><span class="dot free"></span><strong id="cntFree">0</strong> Free</span>
-          <span class="kpi"><span class="dot prime"></span><strong id="cntPrime">0</strong> Prime</span>
-          <span class="kpi"><span class="dot fresh"></span><strong id="cntFresh">0</strong> Fresh</span>
-          <span class="kpi"><span class="dot topup"></span><strong id="cntTopup">0</strong> Top-up</span>
+          <span class="kpi"><span class="dot prime"></span><strong id="cntPrime">0</strong> Due Soon</span>
+          <span class="kpi"><span class="dot fresh"></span><strong id="cntFresh">0</strong> Parked</span>
+          <span class="kpi"><span class="dot topup"></span><strong id="cntTopup">0</strong> Long Stay</span>
+          <span id="kpiSuspect" class="kpi kpi-suspect" hidden><span class="dot suspect"></span><strong id="cntSuspect">0</strong> Check</span>
         </div>
         <span id="zoomModeHint" class="view-hint">Bay View · Z17</span>
       </div>
@@ -118,11 +120,11 @@
       <div class="slider-block">
         <div class="slider-header">
           <span class="slider-label">
-            Prime to Wait Window
+            Due Soon Window
           </span>
           <span id="waitReadout" class="slider-badge">≤ 20m before limit</span>
         </div>
-        <input id="waitSlider" class="wait-slider" type="range" min="5" max="60" step="5" value="20" aria-label="Prime wait-time window in minutes before meter limit" />
+        <input id="waitSlider" class="wait-slider" type="range" min="5" max="60" step="5" value="20" aria-label="Due Soon window in minutes before meter limit" />
         <div class="slider-scale">
           <span>5m</span>
           <span>20m (default)</span>
@@ -169,6 +171,40 @@
         </div>
       </div>
 
+      <section id="sheetStatsCard" class="sheet-card" hidden>
+        <div class="sheet-card-head">
+          <span>Historical Turnover</span>
+          <span id="sheetStatsBadge" class="turn-badge unknown">—</span>
+        </div>
+        <div class="stats-metrics">
+          <div class="stat-pill">
+            <div class="stat-k">30D</div>
+            <div id="stat1M" class="stat-v">—</div>
+            <div id="stat1MSub" class="stat-sub">turnover</div>
+          </div>
+          <div class="stat-pill">
+            <div class="stat-k">60D</div>
+            <div id="stat60D" class="stat-v">—</div>
+            <div class="stat-sub">turnover</div>
+          </div>
+          <div class="stat-pill">
+            <div class="stat-k">1Y</div>
+            <div id="stat1Y" class="stat-v">—</div>
+            <div id="stat1YSub" class="stat-sub">turnover</div>
+          </div>
+        </div>
+        <div id="sheetStatsDesc" class="stats-desc"></div>
+        <div id="sheetDowChart" class="dow-chart" aria-label="7-Day Turnover Likelihood"></div>
+      </section>
+
+      <section id="sheetRedirectCard" class="sheet-card redirect-card" hidden>
+        <div class="sheet-card-head">
+          <span id="sheetRedirectTitle">Better Spot Nearby</span>
+          <span class="card-sub">within 500m</span>
+        </div>
+        <div id="sheetRedirectList" class="redirect-list"></div>
+      </section>
+
       <div id="sheetLastUpdated" class="sheet-updated">Last updated: —</div>
 
       <div class="sheet-actions">
@@ -206,7 +242,7 @@
         </div>
 
         <div class="settings-row">
-          <label for="prefTopupGrace">HKeMeter Top-Up Grace</label>
+          <label for="prefTopupGrace">Long Stay Threshold</label>
           <select id="prefTopupGrace" class="settings-select">
             <option value="10">10m past limit</option>
             <option value="20">20m past limit (Default)</option>
@@ -225,7 +261,7 @@
         </div>
 
         <label class="settings-check-row" for="prefHideTopup">
-          <span>Hide Overnight / Top-Up Bays</span>
+          <span>Hide Long Stay / Overnight Bays</span>
           <input id="prefHideTopup" type="checkbox" />
         </label>
       </div>
@@ -243,6 +279,10 @@
           <span>TD Feed Time</span>
           <strong id="diagFeedTime">—</strong>
         </div>
+        <div class="diag-row">
+          <span>Turnover Stats</span>
+          <strong id="diagStats">Loading…</strong>
+        </div>
       </div>
 
       <button id="clearCacheBtn" class="btn-secondary" type="button">
@@ -253,6 +293,6 @@
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </div>
 
-  <script type="module" src="./js/app.js?v=20261231c"></script>
+  <script type="module" src="./js/app.js?v=20270102t"></script>
 </body>
 </html>

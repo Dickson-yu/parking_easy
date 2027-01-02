@@ -5,6 +5,7 @@
   "type": "module",
   "description": "Parking Easy — High-speed Hong Kong smart parking meter monitor powered by DATA.GOV.HK",
   "scripts": {
-    "test": "node tests/self-test.mjs"
+    "test": "node tests/self-test.mjs",
+    "build:stats": "node scripts/build-turnover-stats.mjs"
   }
 }

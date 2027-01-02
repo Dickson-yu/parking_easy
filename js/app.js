@@ -6,6 +6,7 @@ import {
   aggregateGroups,
   buildDemoBays,
   classifyBay,
+  findNearbyAlternatives,
   formatDuration,
   formatHktFull,
   formatRate,
@@ -15,7 +16,8 @@ import {
   pad2,
   parseOccupancyCsv,
   parseSpacesCsv,
-} from "./engine.js?v=20261231c";
+  summarizeBayStats,
+} from "./engine.js?v=20270102t";
 
 /* ============================================================================
    1. CONSTANTS, HELPERS & INDEXEDDB PERSISTENT CACHE
@@ -27,6 +29,8 @@ const DIRECT_OCC_URL =
 
 const SPACE_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const OCC_CACHE_TTL_MS = 50 * 1000; // 50s (< 60s poll interval to eliminate TTL drift!)
+const BAY_STATS_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const BAY_STATS_URL = "./data/bay-stats.json?v=20270102t";
 const PROXY_TIMEOUT_MS = 10000;
 const DIRECT_TIMEOUT_MS = 15000;
 const STREET_ZOOM_THRESHOLD = 17;
@@ -219,6 +223,7 @@ const initialPrefs = loadPrefs();
 
 const state = {
   demoMode: false,
+  hasLiveData: false,
   netlifyApiStatus: "unknown", // "unknown" | "available" | "unavailable"
   dataSourceLabel: "Connecting…",
   directSpaceCache: null,
@@ -239,6 +244,9 @@ const state = {
   lppFilter: "ALL",
   freePrimeOnly: false,
   index: new SpatialBayIndex(),
+  bayStats: null,
+  bayStatsMeta: null,
+  lastSuspectCount: 0,
   selectedBayId: null,
   lastUpdatedMs: 0,
   fetchTimer: null,
@@ -416,6 +424,59 @@ async function fetchDirectLiveData(signal, forceOccRefresh = false) {
   }
 }
 
+async function loadBayStats(forceReload = false) {
+  if (
+    !forceReload &&
+    typeof window !== "undefined" &&
+    window.__EMBEDDED_BAY_STATS__ &&
+    window.__EMBEDDED_BAY_STATS__.b
+  ) {
+    state.bayStats = window.__EMBEDDED_BAY_STATS__.b;
+    state.bayStatsMeta = window.__EMBEDDED_BAY_STATS__.meta || null;
+    updateDiagnostics();
+    scheduleRender();
+    return;
+  }
+
+  const now = Date.now();
+  if (!forceReload) {
+    const cached = await idbGet("bay_stats_v1");
+    if (cached && cached.b && cached.expiresAt > now) {
+      state.bayStats = cached.b;
+      state.bayStatsMeta = cached.meta || null;
+      updateDiagnostics();
+      scheduleRender();
+      return;
+    }
+  }
+
+  try {
+    const resp = await fetchWithTimeout(BAY_STATS_URL, { cache: forceReload ? "no-cache" : "default" }, 12000);
+    if (!resp.ok) throw new Error(`Stats HTTP ${resp.status}`);
+    const data = await resp.json();
+    if (!data || !data.b) throw new Error("Malformed bay-stats payload");
+    state.bayStats = data.b;
+    state.bayStatsMeta = data.meta || null;
+    idbSet("bay_stats_v1", {
+      b: data.b,
+      meta: data.meta || null,
+      expiresAt: Date.now() + BAY_STATS_TTL_MS,
+    });
+    updateDiagnostics();
+    scheduleRender();
+  } catch {
+    if (
+      typeof window !== "undefined" &&
+      window.__EMBEDDED_BAY_STATS__ &&
+      window.__EMBEDDED_BAY_STATS__.b
+    ) {
+      state.bayStats = window.__EMBEDDED_BAY_STATS__.b;
+      state.bayStatsMeta = window.__EMBEDDED_BAY_STATS__.meta || null;
+    }
+    updateDiagnostics();
+  }
+}
+
 function formatFeedSuffix(feedTs) {
   if (!feedTs || !Number.isFinite(feedTs)) return "";
   const p = getHktParts(feedTs);
@@ -466,6 +527,7 @@ async function loadData(forceRefresh = false) {
         updateStatusHeader("Syncing Edge Live…", false);
         const data = await fetchFromProxy(window.location.origin, signal, forceRefresh);
         state.netlifyApiStatus = "available";
+        state.hasLiveData = true;
         state.dataSourceLabel = data.stale ? "Live Edge (cached)" : "Live Edge (/api/bays)";
         state.tracker.observe(data.bays, Date.now());
         if (Number.isFinite(data.feedUpdatedAt)) state.feedUpdatedAt = data.feedUpdatedAt;
@@ -490,6 +552,7 @@ async function loadData(forceRefresh = false) {
     // Priority 2: Direct Live DATA.GOV.HK CSV (with IndexedDB 24h space cache)
     updateStatusHeader(state.directSpaceCache ? "Refreshing Live…" : "Loading HK Meters…", false);
     await fetchDirectLiveData(signal, forceRefresh);
+    state.hasLiveData = true;
     state.dataSourceLabel = "Direct DATA.GOV.HK";
     state.tracker.observe(state.index.bays, Date.now());
     state.lastUpdatedMs = Date.now();
@@ -501,7 +564,7 @@ async function loadData(forceRefresh = false) {
   } catch (err) {
     if (err && err.name === "AbortError") return;
     // Preserve last known live bays instead of wiping the map with Demo data
-    if (state.index.bays.length > 0 && !state.demoMode) {
+    if (state.hasLiveData && state.index.bays.length > 0) {
       state.dataSourceLabel = "Retrying (last live)";
       updateStatusHeader(
         `Retrying · ${state.index.bays.length.toLocaleString()} bays${formatFeedSuffix(state.feedUpdatedAt)}`,
@@ -586,12 +649,15 @@ function renderMap() {
     displayMode: state.displayMode,
     waitWindow: state.waitWindow,
     topupGrace: state.topupGrace,
+    index: state.index,
+    bayStats: state.bayStats,
   };
 
   let cFree = 0;
   let cPrime = 0;
   let cFresh = 0;
   let cTopup = 0;
+  let cSuspect = 0;
   const classified = [];
 
   for (let i = 0, len = sourceBays.length; i < len; i++) {
@@ -599,6 +665,7 @@ function renderMap() {
     const cls = classifyBay(bay, nowMs, opts);
 
     if (cls.tier === "free") cFree++;
+    else if (cls.tier === "suspect") cSuspect++;
     else if (cls.tier === "prime") cPrime++;
     else if (cls.tier === "fresh") cFresh++;
     else if (cls.tier === "topup") cTopup++;
@@ -609,10 +676,15 @@ function renderMap() {
     classified.push({ bay, cls });
   }
 
+  state.lastSuspectCount = cSuspect;
   document.getElementById("cntFree").textContent = String(cFree);
   document.getElementById("cntPrime").textContent = String(cPrime);
   document.getElementById("cntFresh").textContent = String(cFresh);
   document.getElementById("cntTopup").textContent = String(cTopup);
+  const kpiSuspect = document.getElementById("kpiSuspect");
+  const cntSuspectEl = document.getElementById("cntSuspect");
+  if (cntSuspectEl) cntSuspectEl.textContent = String(cSuspect);
+  if (kpiSuspect) kpiSuspect.hidden = cSuspect === 0;
 
   const mode =
     zoom >= STREET_ZOOM_THRESHOLD
@@ -649,6 +721,7 @@ function renderMap() {
 const TIER_PRIORITY = {
   free: 450,
   prime: 380,
+  suspect: 310,
   nopark: 260,
   fresh: 200,
   topup: 140,
@@ -656,8 +729,33 @@ const TIER_PRIORITY = {
   unknown: 90,
 };
 
+function buildBayMarkerHtml(cls, dx, dy, isSelected, hasReset, renderKind) {
+  if (renderKind === "dot") {
+    return `<div class="bay-dot-only tier-${cls.tier}${isSelected ? " selected" : ""}"></div>`;
+  }
+  const subText = cls.subText || "";
+  const isTwoLine = Boolean(subText);
+  const pillClass = `bay-pill status-${cls.tier}${isTwoLine ? " two-line" : ""}${isSelected ? " selected" : ""}${hasReset ? " has-reset" : ""}`;
+  const pillInner = isTwoLine
+    ? `<span class="pill-main">${escapeHtml(cls.pillText)}</span><span class="pill-sub">${escapeHtml(subText)}</span>`
+    : escapeHtml(cls.pillText);
+  const pillHtml = `<div class="${pillClass}" style="margin-left:${dx}px;margin-top:${dy}px">${pillInner}</div>`;
+  if (dx !== 0 || dy !== 0) {
+    const stroke = cls.tier === "suspect" ? "#D97706" : "#5C5752";
+    const dash = cls.tier === "suspect" ? ' stroke-dasharray="2,2"' : "";
+    return (
+      `<svg class="bay-leader" width="1" height="1" overflow="visible" aria-hidden="true">` +
+      `<line x1="0" y1="0" x2="${dx}" y2="${dy}" stroke="${stroke}" stroke-width="1.25" stroke-opacity="0.7"${dash} />` +
+      `</svg>` +
+      `<span class="bay-anchor-dot tier-${cls.tier}" aria-hidden="true"></span>` +
+      pillHtml
+    );
+  }
+  return pillHtml;
+}
+
 function renderBayPillsDiffed(items) {
-  // Prioritize Free, Prime, and Selected bay for exact coordinates
+  // Prioritize Free, Due Soon, and Selected bay for exact coordinates
   const selectedId = state.selectedBayId;
   items.sort((a, b) => {
     if (a.bay.id === selectedId) return -1;
@@ -678,7 +776,9 @@ function renderBayPillsDiffed(items) {
     const pt = map.latLngToLayerPoint([bay.lat, bay.lng]);
     const isHighPriority = isSelected || cls.tier === "free" || cls.tier === "prime";
     const placement = collider.place(pt.x, pt.y, isHighPriority);
-    if (!placement.placed) continue;
+    const renderKind = placement.placed ? "pill" : "dot";
+    const dx = placement.placed ? placement.dx : 0;
+    const dy = placement.placed ? placement.dy : 0;
 
     renderedCount++;
     nextIds.add(bay.id);
@@ -686,48 +786,43 @@ function renderBayPillsDiffed(items) {
     const resetNote = state.tracker.getNote(bay.id);
     const hasReset = Boolean(resetNote);
     const subText = cls.subText || "";
-    const isTwoLine = Boolean(subText);
-    const pillClass = `bay-pill status-${cls.tier}${isTwoLine ? " two-line" : ""}${isSelected ? " selected" : ""}${hasReset ? " has-reset" : ""}`;
-    const pillHtml = isTwoLine
-      ? `<span class="pill-main">${escapeHtml(cls.pillText)}</span><span class="pill-sub">${escapeHtml(subText)}</span>`
-      : escapeHtml(cls.pillText);
-    const zIndex = isSelected ? 900 : TIER_PRIORITY[cls.tier] || 100;
+    const zIndex = isSelected
+      ? 900
+      : renderKind === "dot"
+      ? 70
+      : TIER_PRIORITY[cls.tier] || 100;
     const existing = bayMarkerPool.get(bay.id);
 
     if (existing) {
-      // Update DOM in-place ONLY if visual state changed!
       const el = existing.marker.getElement();
-      const pill = el ? el.firstElementChild : null;
       if (
-        pill &&
-        (existing.tier !== cls.tier ||
+        el &&
+        (existing.renderKind !== renderKind ||
+          existing.tier !== cls.tier ||
           existing.pillText !== cls.pillText ||
           existing.subText !== subText ||
-          existing.dx !== placement.dx ||
-          existing.dy !== placement.dy ||
+          existing.dx !== dx ||
+          existing.dy !== dy ||
           existing.selected !== isSelected ||
           existing.hasReset !== hasReset)
       ) {
-        pill.className = pillClass;
-        pill.innerHTML = pillHtml;
-        pill.style.marginLeft = `${placement.dx}px`;
-        pill.style.marginTop = `${placement.dy}px`;
+        el.innerHTML = buildBayMarkerHtml(cls, dx, dy, isSelected, hasReset, renderKind);
         existing.marker.setZIndexOffset(zIndex);
+        existing.renderKind = renderKind;
         existing.tier = cls.tier;
         existing.pillText = cls.pillText;
         existing.subText = subText;
-        existing.dx = placement.dx;
-        existing.dy = placement.dy;
+        existing.dx = dx;
+        existing.dy = dy;
         existing.selected = isSelected;
         existing.hasReset = hasReset;
       }
-      // Update click closure reference to freshest bay/cls
       existing.bay = bay;
       existing.cls = cls;
     } else {
       const icon = L.divIcon({
         className: "bay-marker-wrap",
-        html: `<div class="${pillClass}" style="margin-left:${placement.dx}px;margin-top:${placement.dy}px">${pillHtml}</div>`,
+        html: buildBayMarkerHtml(cls, dx, dy, isSelected, hasReset, renderKind),
         iconSize: [0, 0],
         iconAnchor: [0, 0],
       });
@@ -741,11 +836,12 @@ function renderBayPillsDiffed(items) {
         marker,
         bay,
         cls,
+        renderKind,
         tier: cls.tier,
         pillText: cls.pillText,
         subText,
-        dx: placement.dx,
-        dy: placement.dy,
+        dx,
+        dy,
         selected: isSelected,
         hasReset,
       };
@@ -794,7 +890,7 @@ function renderGroupSummariesDiffed(classifiedItems, mode) {
     const name = g.nameTc || formatTitleCase(g.name);
     let badges = "";
     if (g.free > 0) badges += `<span class="st-badge free">${g.free} Free</span>`;
-    if (g.prime > 0) badges += `<span class="st-badge prime">${g.prime} Prime</span>`;
+    if (g.prime > 0) badges += `<span class="st-badge prime">${g.prime} Due Soon</span>`;
     if (!badges) badges = `<span class="st-badge muted">${g.count} bays</span>`;
 
     const cls = g.free > 0 ? "has-free" : g.prime > 0 ? "has-prime" : "";
@@ -851,7 +947,162 @@ function openDetailSheet(bay, cls) {
   scheduleRender();
 }
 
+const DOW_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+function getClassifyOpts(nowMs) {
+  return {
+    hktNow: getHktParts(nowMs),
+    displayMode: state.displayMode,
+    waitWindow: state.waitWindow,
+    topupGrace: state.topupGrace,
+    index: state.index,
+    bayStats: state.bayStats,
+  };
+}
+
+function populateStatsCard(bay, hktNow) {
+  const card = document.getElementById("sheetStatsCard");
+  if (!card) return;
+  const tuple = state.bayStats ? state.bayStats[bay.id] : null;
+  const stats = summarizeBayStats(tuple, hktNow.dow);
+  if (!stats) {
+    card.hidden = true;
+    return;
+  }
+
+  card.hidden = false;
+  const badge = document.getElementById("sheetStatsBadge");
+  if (badge) {
+    badge.className = `turn-badge ${stats.rating}`;
+    badge.textContent = stats.ratingLabel;
+  }
+
+  const setVal = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = Number.isFinite(val) && val >= 0 ? `${val}%` : "—";
+  };
+  setVal("stat1M", stats.m1Turn);
+  setVal("stat60D", stats.d60Turn);
+  setVal("stat1Y", stats.yrTurn);
+
+  const sub1M = document.getElementById("stat1MSub");
+  if (sub1M) {
+    sub1M.textContent =
+      stats.m1Long >= 0 ? `${stats.m1Long}% long stay` : "turnover";
+  }
+  const sub1Y = document.getElementById("stat1YSub");
+  if (sub1Y) {
+    sub1Y.textContent =
+      stats.yrFree >= 0 ? `${stats.yrFree}% free` : "turnover";
+  }
+
+  const desc = document.getElementById("sheetStatsDesc");
+  if (desc) desc.textContent = stats.ratingDesc;
+
+  const chart = document.getElementById("sheetDowChart");
+  if (chart) {
+    let html = "";
+    for (let d = 0; d < 7; d++) {
+      const v = stats.byDow[d];
+      const hasVal = Number.isFinite(v) && v >= 0;
+      const pctTxt = hasVal ? `${v}%` : "—";
+      const h = hasVal ? Math.max(8, Math.min(100, v)) : 6;
+      const lvl = !hasVal ? "" : v >= 65 ? "high" : v >= 40 ? "moderate" : "low";
+      const todayCls = d === hktNow.dow ? " today" : "";
+      html +=
+        `<div class="dow-col${todayCls}">` +
+        `<span class="dow-pct">${pctTxt}</span>` +
+        `<div class="dow-track"><div class="dow-fill ${lvl}" style="height:${h}%"></div></div>` +
+        `<span class="dow-lbl">${DOW_LABELS[d]}</span>` +
+        `</div>`;
+    }
+    chart.innerHTML = html;
+  }
+}
+
+function populateRedirectCard(bay, cls, nowMs, hktNow) {
+  const card = document.getElementById("sheetRedirectCard");
+  const listEl = document.getElementById("sheetRedirectList");
+  const titleEl = document.getElementById("sheetRedirectTitle");
+  if (!card || !listEl) return;
+
+  if (cls.tier === "free") {
+    card.hidden = true;
+    listEl.innerHTML = "";
+    return;
+  }
+
+  const alts = findNearbyAlternatives(state.index, bay.lat, bay.lng, nowMs, {
+    excludeBayId: bay.id,
+    maxRadiusMeters: 500,
+    limit: 2,
+    vehicleType: state.vehicleType,
+    lppFilter: state.lppFilter,
+    waitWindow: state.waitWindow,
+    topupGrace: state.topupGrace,
+    displayMode: state.displayMode,
+    hktNow,
+    bayStats: state.bayStats,
+  });
+
+  if (alts.length === 0) {
+    card.hidden = true;
+    listEl.innerHTML = "";
+    return;
+  }
+
+  if (titleEl) {
+    titleEl.textContent =
+      cls.tier === "suspect" ? "Verified Spot Nearby" : "Better Spot Nearby";
+  }
+
+  listEl.innerHTML = alts
+    .map((alt) => {
+      const badgeCls = alt.cls.tier === "free" ? "free" : "prime";
+      const badgeTxt = alt.cls.tier === "free" ? "FREE" : "DUE SOON";
+      const stName = formatTitleCase(alt.bay.street);
+      const turnTxt =
+        alt.stats && alt.stats.todayTurn >= 0
+          ? ` · ${alt.stats.todayTurn}% turn`
+          : alt.stats && alt.stats.score >= 0
+          ? ` · ${alt.stats.score}% turn`
+          : "";
+      return (
+        `<div class="redirect-item">` +
+        `<div class="redirect-info">` +
+        `<div class="redirect-top">` +
+        `<span class="redirect-badge ${badgeCls}">${badgeTxt}</span>` +
+        `<span class="redirect-bay">Bay ${escapeHtml(alt.bay.id)} · ${escapeHtml(stName)}</span>` +
+        `</div>` +
+        `<div class="redirect-meta">${alt.distMeters}m · ~${alt.walkMins} min walk${escapeHtml(turnTxt)}</div>` +
+        `</div>` +
+        `<div class="redirect-actions">` +
+        `<button type="button" class="redirect-btn" data-bay-id="${escapeHtml(alt.bay.id)}">Show</button>` +
+        `<a class="redirect-go" href="https://www.google.com/maps/search/?api=1&query=${alt.bay.lat},${alt.bay.lng}" target="_blank" rel="noopener noreferrer">Go</a>` +
+        `</div>` +
+        `</div>`
+      );
+    })
+    .join("");
+
+  listEl.querySelectorAll(".redirect-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetId = btn.dataset.bayId;
+      const target = targetId ? state.index.byId.get(targetId.toUpperCase()) : null;
+      if (!target) return;
+      ensureBayVisibleInFilters(target);
+      map.setView([target.lat, target.lng], 19, { animate: true });
+      openDetailSheet(target, classifyBay(target, Date.now(), getClassifyOpts(Date.now())));
+    });
+  });
+
+  card.hidden = false;
+}
+
 function populateDetailSheet(bay, cls) {
+  const nowMs = Date.now();
+  const hktNow = getHktParts(nowMs);
+
   const tag = document.getElementById("sheetStatusTag");
   tag.className = "status-tag " + cls.tier;
   tag.textContent = cls.statusLabel;
@@ -863,12 +1114,14 @@ function populateDetailSheet(bay, cls) {
 
   const noteEl = document.getElementById("sheetAccuracyNote");
   const notes = [];
+  if (cls.suspectReason) {
+    notes.push(cls.suspectReason);
+  }
   if (cls.batchReset) {
     notes.push("Overnight daily reset by TD (~06:00/07:00 AM) — car likely parked earlier.");
   }
   const resetInfo = state.tracker.getNote(bay.id);
   if (resetInfo && resetInfo.originChangedTs !== null) {
-    const hktNow = getHktParts(Date.now());
     const originStr = formatHktFull(resetInfo.originChangedTs, hktNow);
     notes.push(
       `Sensor timestamp jumped ${resetInfo.resetCount}× while still occupied (earliest seen: ${originStr}).`
@@ -895,6 +1148,9 @@ function populateDetailSheet(bay, cls) {
   const sched = OPERATING_SCHEDULES[bay.op];
   document.getElementById("sheetHours").textContent = sched ? sched.label : `Period ${bay.op}`;
 
+  populateStatsCard(bay, hktNow);
+  populateRedirectCard(bay, cls, nowMs, hktNow);
+
   const sheetUpd = document.getElementById("sheetLastUpdated");
   if (sheetUpd) sheetUpd.textContent = formatLastUpdatedText();
 
@@ -916,6 +1172,7 @@ function updateDiagnostics() {
   const srcEl = document.getElementById("diagSource");
   const baysEl = document.getElementById("diagBays");
   const feedEl = document.getElementById("diagFeedTime");
+  const statsEl = document.getElementById("diagStats");
   if (srcEl) srcEl.textContent = state.dataSourceLabel || "Connecting…";
   if (baysEl) baysEl.textContent = state.index.bays.length.toLocaleString();
   if (feedEl) {
@@ -924,6 +1181,16 @@ function updateDiagnostics() {
       : state.demoMode
       ? "Demo (offline)"
       : "—";
+  }
+  if (statsEl) {
+    const meta = state.bayStatsMeta;
+    if (state.bayStats && meta) {
+      statsEl.textContent = `${Number(meta.bays || Object.keys(state.bayStats).length).toLocaleString()} bays (${meta.snapshots1Y || 0}d)`;
+    } else if (state.bayStats) {
+      statsEl.textContent = `${Object.keys(state.bayStats).length.toLocaleString()} bays`;
+    } else {
+      statsEl.textContent = "Not loaded";
+    }
   }
 }
 
@@ -1038,11 +1305,7 @@ function ensureBayVisibleInFilters(bay) {
     });
     relaxed.push("All durations");
   }
-  const cls = classifyBay(bay, Date.now(), {
-    displayMode: state.displayMode,
-    waitWindow: state.waitWindow,
-    topupGrace: state.topupGrace,
-  });
+  const cls = classifyBay(bay, Date.now(), getClassifyOpts(Date.now()));
   if (state.freePrimeOnly && cls.tier !== "free" && cls.tier !== "prime") {
     state.freePrimeOnly = false;
     const fpBtn = document.getElementById("freePrimeBtn");
@@ -1054,7 +1317,7 @@ function ensureBayVisibleInFilters(bay) {
     savePrefs();
     const ht = document.getElementById("prefHideTopup");
     if (ht) ht.checked = false;
-    relaxed.push("Top-up shown");
+    relaxed.push("Long Stay shown");
   }
   if (relaxed.length > 0) {
     showToast(`Filters widened (${relaxed.join(", ")}) to show Bay ${bay.id}`);
@@ -1072,11 +1335,8 @@ function jumpToQuery(rawQuery) {
   const match = result.bay;
   ensureBayVisibleInFilters(match);
   map.setView([match.lat, match.lng], result.type === "street" ? 18 : 19, { animate: true });
-  const cls = classifyBay(match, Date.now(), {
-    displayMode: state.displayMode,
-    waitWindow: state.waitWindow,
-    topupGrace: state.topupGrace,
-  });
+  const nowMs = Date.now();
+  const cls = classifyBay(match, nowMs, getClassifyOpts(nowMs));
   openDetailSheet(match, cls);
 }
 
@@ -1119,17 +1379,37 @@ onId("jump568Btn", "click", () => {
   const b568 = state.index.byId.get("568A") || state.index.byId.get("568B");
   if (b568) {
     ensureBayVisibleInFilters(b568);
-    openDetailSheet(
-      b568,
-      classifyBay(b568, Date.now(), {
-        displayMode: state.displayMode,
-        waitWindow: state.waitWindow,
-        topupGrace: state.topupGrace,
-      })
-    );
+    const nowMs = Date.now();
+    openDetailSheet(b568, classifyBay(b568, nowMs, getClassifyOpts(nowMs)));
   } else {
     showToast("Centered on Pole 568 (Northcote Close)");
   }
+});
+
+onId("bestNearbyBtn", "click", () => {
+  const origin = userGpsMarker ? userGpsMarker.getLatLng() : map.getCenter();
+  const nowMs = Date.now();
+  const alts = findNearbyAlternatives(state.index, origin.lat, origin.lng, nowMs, {
+    maxRadiusMeters: 600,
+    limit: 1,
+    vehicleType: state.vehicleType,
+    lppFilter: state.lppFilter,
+    waitWindow: state.waitWindow,
+    topupGrace: state.topupGrace,
+    displayMode: state.displayMode,
+    hktNow: getHktParts(nowMs),
+    bayStats: state.bayStats,
+  });
+  if (alts.length === 0) {
+    showToast("No Free or Due Soon bays within 600m");
+    return;
+  }
+  const best = alts[0];
+  ensureBayVisibleInFilters(best.bay);
+  map.setView([best.bay.lat, best.bay.lng], 19, { animate: true });
+  openDetailSheet(best.bay, best.cls);
+  const label = best.cls.tier === "free" ? "FREE" : "Due Soon";
+  showToast(`Best nearby: Bay ${best.bay.id} (${label} · ${best.distMeters}m)`);
 });
 
 onId("settingsBtn", "click", openSettingsModal);
@@ -1179,17 +1459,21 @@ onId("prefHideTopup", "change", (e) => {
 });
 
 onId("clearCacheBtn", "click", async () => {
-  await idbDelete("spaces_v2");
+  await Promise.all([idbDelete("spaces_v2"), idbDelete("bay_stats_v1")]);
   state.directSpaceCache = null;
   state.directSpaceExpiresAt = 0;
   state.directOccMap = null;
   state.directOccExpiresAt = 0;
+  state.bayStats = null;
+  state.bayStatsMeta = null;
+  state.hasLiveData = false;
   state.netlifyApiStatus = "unknown";
   state.feedUpdatedAt = null;
   state.tracker.clear();
   closeOverlays();
   showToast("Cache cleared — reconnecting live feed…");
   loadData(true);
+  loadBayStats(true);
 });
 
 onId("vehicleSelect", "change", (e) => {
@@ -1301,6 +1585,9 @@ window.__PARKING_EASY_DEBUG__ = () => ({
   lastUpdatedMs: state.lastUpdatedMs,
   netlifyApiStatus: state.netlifyApiStatus,
   dataSourceLabel: state.dataSourceLabel,
+  bayStatsLoaded: Boolean(state.bayStats),
+  bayStatsCount: state.bayStats ? Object.keys(state.bayStats).length : 0,
+  suspectCount: state.lastSuspectCount,
 });
 
 // Optional silent GPS centering if user chose "My GPS Location" as startup area
@@ -1327,5 +1614,6 @@ if (state.startArea === "gps" && navigator.geolocation) {
   );
 }
 
-// Initial load
+// Initial load (stats load non-blocking in parallel)
 loadData(false);
+loadBayStats(false);

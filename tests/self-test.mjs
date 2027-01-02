@@ -11,16 +11,20 @@ import {
   aggregateGroups,
   buildDemoBays,
   classifyBay,
+  detectSuspectFreeBay,
   evaluateOperatingStatus,
+  findNearbyAlternatives,
   formatDuration,
   formatRate,
   getHktParts,
+  haversineMeters,
   isBatchResetTimestamp,
   mergeSpaceAndOccupancy,
   parseCsvLine,
   parseHktCsvTimestamp,
   parseOccupancyCsv,
   parseSpacesCsv,
+  summarizeBayStats,
 } from "../js/engine.js";
 import { handleBaysRequest, resetCacheForTest } from "../netlify/functions/bays.mjs";
 
@@ -340,7 +344,7 @@ await test("Overnight daily batch-reset detection flags 06:00/07:00 AM HKT accur
   assert.equal(cls.batchReset, true);
   assert.equal(cls.pillText, "06:00*");
   assert.equal(cls.tier, "topup");
-  assert.ok(cls.statusLabel.includes("TD Daily Reset"));
+  assert.ok(cls.statusLabel.includes("Overnight Reset"));
 
   const clsElapsed = classifyBay(
     { id: "568A", op: "D", lpp: 120, meterStatus: "N", status: "O", changedTs: ts0600 },
@@ -362,13 +366,13 @@ await test("classifyBay honors custom topupGrace (10m vs 30m)", () => {
   const now = hktEpoch(2026, 12, 30, 14, 0);
   const bay135m = { id: "2729A", op: "D", lpp: 120, meterStatus: "N", status: "O", changedTs: now - 135 * 60000 };
   assert.equal(classifyBay(bay135m, now, { waitWindow: 20, topupGrace: 10 }).tier, "topup");
-  assert.equal(classifyBay(bay135m, now, { waitWindow: 20, topupGrace: 10 }).statusLabel, "Likely HKeMeter Top-Up (>10m past limit)");
+  assert.equal(classifyBay(bay135m, now, { waitWindow: 20, topupGrace: 10 }).statusLabel, "Long Stay (>10m past limit)");
   assert.equal(classifyBay(bay135m, now, { waitWindow: 20, topupGrace: 20 }).tier, "prime");
   assert.equal(classifyBay(bay135m, now, { waitWindow: 20, topupGrace: 30 }).tier, "prime");
 
   const bay155m = { id: "2729A", op: "D", lpp: 120, meterStatus: "N", status: "O", changedTs: now - 155 * 60000 };
   assert.equal(classifyBay(bay155m, now, { waitWindow: 20, topupGrace: 30 }).tier, "topup");
-  assert.equal(classifyBay(bay155m, now, { waitWindow: 20, topupGrace: 30 }).statusLabel, "Likely HKeMeter Top-Up (>30m past limit)");
+  assert.equal(classifyBay(bay155m, now, { waitWindow: 20, topupGrace: 30 }).statusLabel, "Long Stay (>30m past limit)");
 });
 
 await test("Netlify /api/bays sends If-None-Match (304) and serves stale warm cache on upstream 503", async () => {
@@ -760,6 +764,154 @@ await test("Street & District aggregation prioritizes Free & Prime areas cleanly
   // First street must have >= Free count than last street
   assert.ok(streets[0].free >= streets[streets.length - 1].free);
   assert.ok(districts[0].free >= districts[districts.length - 1].free);
+});
+
+await test("Option B tier labels match Free Now, Due Soon, Parked, Long Stay", () => {
+  const now = hktEpoch(2026, 12, 30, 14, 0);
+  const base = { id: "900A", pole: "900", op: "D", lpp: 120, meterStatus: "N" };
+  assert.equal(classifyBay({ ...base, status: "V", changedTs: now - 10 * 60000 }, now).statusLabel, "Free Now");
+  assert.ok(classifyBay({ ...base, status: "O", changedTs: now - 110 * 60000 }, now).statusLabel.startsWith("Due Soon ("));
+  assert.equal(classifyBay({ ...base, status: "O", changedTs: now - 30 * 60000 }, now).statusLabel, "Parked");
+  assert.ok(classifyBay({ ...base, status: "O", changedTs: now - 180 * 60000 }, now).statusLabel.startsWith("Long Stay"));
+  assert.ok(classifyBay({ ...base, status: "O", changedTs: now - 900 * 60000 }, now).statusLabel.includes("Overnight / Extended"));
+});
+
+await test("Ghost / Stuck-Vacant sensor detection flags 24h+, 6h+ active-sibling, and historical anomalies only when V", () => {
+  const now = hktEpoch(2026, 12, 30, 14, 0);
+  const bayV24 = { id: "20337B", pole: "20337", lat: 22.27, lng: 114.18, vt: "A", op: "D", lpp: 120, meterStatus: "N", status: "V", changedTs: now - 25 * 3600000 };
+  const cls24 = classifyBay(bayV24, now);
+  assert.equal(cls24.tier, "suspect");
+  assert.equal(cls24.pillText, "FREE?");
+  assert.equal(cls24.suspectFree, true);
+  assert.ok(cls24.suspectReason.length > 10);
+
+  // 8h vacant with active same-pole sibling -> suspect
+  const bayV8 = { id: "700A", pole: "700", lat: 22.27, lng: 114.18, vt: "A", op: "D", lpp: 120, meterStatus: "N", status: "V", changedTs: now - 8 * 3600000 };
+  const sibO = { id: "700B", pole: "700", lat: 22.27001, lng: 114.18001, vt: "A", op: "D", lpp: 120, meterStatus: "N", status: "O", changedTs: now - 60 * 60000 };
+  const idxWithSib = new SpatialBayIndex([bayV8, sibO]);
+  assert.equal(classifyBay(bayV8, now, { index: idxWithSib }).tier, "suspect");
+
+  // 8h vacant with NO active sibling -> stays genuine free
+  const idxAlone = new SpatialBayIndex([bayV8]);
+  assert.equal(detectSuspectFreeBay(bayV8, now, { index: idxAlone }), null);
+  assert.equal(classifyBay(bayV8, now, { index: idxAlone }).tier, "free");
+
+  // Historical anomaly flag (tuple[13] === 1) flags V as suspect, does NOT flag O
+  const histStats = { "800A": [90, 95, 5, 92, 95, 5, 90, 90, 90, 90, 90, 90, 90, 1] };
+  const bayHistV = { id: "800A", pole: "800", lat: 22.27, lng: 114.18, vt: "A", op: "D", lpp: 120, meterStatus: "N", status: "V", changedTs: now - 10 * 60000 };
+  const bayHistO = { ...bayHistV, status: "O", changedTs: now - 30 * 60000 };
+  assert.equal(classifyBay(bayHistV, now, { bayStats: histStats }).tier, "suspect");
+  assert.equal(classifyBay(bayHistO, now, { bayStats: histStats }).tier, "fresh");
+});
+
+await test("summarizeBayStats handles High, Moderate, Low, Unknown, Suspect, and DOW lookup", () => {
+  const high = summarizeBayStats([80, 10, 20, 75, 78, 22, 90, 70, 65, 72, 68, 75, 82, 0], 0);
+  assert.equal(high.rating, "high");
+  assert.equal(high.todayTurn, 90);
+  assert.ok(high.score >= 65);
+
+  const mod = summarizeBayStats([50, 5, 50, 55, 52, 48, 45, 50, 52, 48, 55, 60, 40, 0], 3);
+  assert.equal(mod.rating, "moderate");
+  assert.equal(mod.todayTurn, 48);
+
+  const low = summarizeBayStats([25, 2, 75, 20, 18, 82, 20, 15, 25, 30, 18, 22, 10, 0], 6);
+  assert.equal(low.rating, "low");
+  assert.equal(low.todayTurn, 10);
+
+  const unk = summarizeBayStats([-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0], 1);
+  assert.equal(unk.rating, "unknown");
+  assert.equal(unk.score, -1);
+
+  const sus = summarizeBayStats([85, 95, 15, 100, 100, 0, 80, 85, 90, 80, 85, 87, 88, 1], 2);
+  assert.equal(sus.rating, "suspect");
+  assert.equal(sus.score, -1);
+  assert.equal(sus.suspectFree, true);
+});
+
+await test("haversineMeters & findNearbyAlternatives rank Free > Due Soon and exclude suspect/busy/far bays", () => {
+  const now = hktEpoch(2026, 12, 30, 14, 0);
+  // Sanity check ~111m per 0.001 deg latitude
+  const dLat = haversineMeters(22.2700, 114.1800, 22.2710, 114.1800);
+  assert.ok(dLat > 105 && dLat < 118, `Unexpected haversineMeters: ${dLat}`);
+
+  const origin = { id: "ORIG", pole: "1", lat: 22.2740, lng: 114.1830, vt: "A", op: "D", lpp: 120, meterStatus: "N", status: "O", changedTs: now - 30 * 60000 };
+  const freeNear = { id: "F_NEAR", pole: "2", lat: 22.2744, lng: 114.1832, vt: "A", op: "D", lpp: 120, meterStatus: "N", status: "V", changedTs: now - 5 * 60000 };
+  const freeFast = { id: "F_FAST", pole: "3", lat: 22.2745, lng: 114.1833, vt: "A", op: "D", lpp: 120, meterStatus: "N", status: "V", changedTs: now - 8 * 60000 };
+  const dueSoon = { id: "DUE1", pole: "4", lat: 22.2742, lng: 114.1831, vt: "A", op: "D", lpp: 120, meterStatus: "N", status: "O", changedTs: now - 115 * 60000 };
+  const suspectLive = { id: "SUS_LIVE", pole: "5", lat: 22.2741, lng: 114.1830, vt: "A", op: "D", lpp: 120, meterStatus: "N", status: "V", changedTs: now - 48 * 3600000 };
+  const suspectHist = { id: "SUS_HIST", pole: "6", lat: 22.2741, lng: 114.1831, vt: "A", op: "D", lpp: 120, meterStatus: "N", status: "V", changedTs: now - 10 * 60000 };
+  const parked = { id: "PARKED", pole: "7", lat: 22.27405, lng: 114.1830, vt: "A", op: "D", lpp: 120, meterStatus: "N", status: "O", changedTs: now - 20 * 60000 };
+  const longStay = { id: "LONG", pole: "8", lat: 22.27406, lng: 114.1830, vt: "A", op: "D", lpp: 120, meterStatus: "N", status: "O", changedTs: now - 200 * 60000 };
+  const noPark = { id: "NOPK", pole: "9", lat: 22.27407, lng: 114.1830, vt: "A", op: "S", lpp: 120, meterStatus: "N", status: "V", changedTs: now - 5 * 60000 };
+  const tooFar = { id: "FAR", pole: "10", lat: 22.2840, lng: 114.1830, vt: "A", op: "D", lpp: 120, meterStatus: "N", status: "V", changedTs: now - 5 * 60000 };
+
+  const bayStats = {
+    F_NEAR: [25, 10, 75, 25, 25, 75, 25, 25, 25, 25, 25, 25, 25, 0],
+    F_FAST: [90, 20, 10, 92, 95, 5, 90, 90, 90, 90, 90, 90, 90, 0],
+    SUS_HIST: [90, 95, 5, 95, 98, 2, 90, 90, 90, 90, 90, 90, 90, 1],
+  };
+
+  const idx = new SpatialBayIndex([origin, freeNear, freeFast, dueSoon, suspectLive, suspectHist, parked, longStay, noPark, tooFar]);
+  const res = findNearbyAlternatives(idx, origin.lat, origin.lng, now, {
+    excludeBayId: "ORIG",
+    maxRadiusMeters: 500,
+    limit: 5,
+    vehicleType: "A",
+    bayStats,
+  });
+
+  const ids = res.map((r) => r.bay.id);
+  assert.deepEqual(ids, ["F_FAST", "F_NEAR", "DUE1"]);
+  assert.ok(!ids.includes("SUS_LIVE"));
+  assert.ok(!ids.includes("SUS_HIST"));
+  assert.ok(!ids.includes("PARKED"));
+  assert.ok(!ids.includes("LONG"));
+  assert.ok(!ids.includes("NOPK"));
+  assert.ok(!ids.includes("FAR"));
+  assert.ok(!ids.includes("ORIG"));
+});
+
+await test("Tight PixelCollisionHash caps offsets within ±56px / ±36px with zero overlaps", () => {
+  for (const [minDx, minDy] of [[44, 23], [52, 33]]) {
+    const collider = new PixelCollisionHash(minDx, minDy);
+    const placed = [];
+    for (let i = 0; i < 500; i++) {
+      const px = (i % 20) * 16;
+      const py = Math.floor(i / 20) * 10;
+      const res = collider.place(px, py, false);
+      if (res.placed) {
+        assert.ok(Math.abs(res.dx) <= 56, `dx ${res.dx} exceeds 56px`);
+        assert.ok(Math.abs(res.dy) <= 36, `dy ${res.dy} exceeds 36px`);
+        const fx = px + res.dx;
+        const fy = py + res.dy;
+        for (const prev of placed) {
+          assert.ok(Math.abs(prev.x - fx) >= minDx || Math.abs(prev.y - fy) >= minDy, "Overlap detected");
+        }
+        placed.push({ x: fx, y: fy });
+      }
+    }
+    assert.ok(placed.length > 20);
+  }
+});
+
+await test("data/bay-stats.json real 2026 dataset integrity & suspect sensor verification", () => {
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const statsPath = path.join(root, "data", "bay-stats.json");
+  assert.ok(fs.existsSync(statsPath), "data/bay-stats.json must exist");
+  const raw = fs.readFileSync(statsPath, "utf8");
+  assert.ok(raw.length < 1500 * 1024, `data/bay-stats.json too large: ${raw.length} bytes`);
+  const stats = JSON.parse(raw);
+  assert.ok(stats.meta.bays >= 15000, `Expected >= 15000 bays, got ${stats.meta.bays}`);
+  assert.ok(stats.meta.snapshots1Y >= 90);
+  assert.ok(stats.meta.snapshots60D >= 40);
+  assert.ok(stats.meta.snapshots30D >= 20, `Expected >= 20 rolling 30D snapshots, got ${stats.meta.snapshots30D}`);
+  assert.ok(Array.isArray(stats.meta.rollingWindowDays) && stats.meta.rollingWindowDays.length === 3);
+  assert.ok(stats.meta.suspectBays > 0);
+  for (const id of ["568A", "568B", "2729A", "2728B"]) {
+    const t = stats.b[id];
+    assert.ok(Array.isArray(t) && t.length === 14, `Expected 14-int tuple for ${id}`);
+  }
+  assert.equal(stats.b["20337B"][13], 1, "Known stuck-vacant bay 20337B must be flagged suspectFree=1");
 });
 
 console.log(`\n========================================`);

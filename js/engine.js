@@ -655,8 +655,64 @@ export function formatRate(lpp, pu, tu) {
 }
 
 /**
+ * Detects stuck-vacant ("ghost free") / false-alarm parking sensors using:
+ *  1. Live vacant duration >= 24h
+ *  2. Live vacant duration >= 6h while a same-pole sibling bay is active
+ *  3. Historical peer-divergent anomaly flag (tuple[13] === 1)
+ */
+export function detectSuspectFreeBay(bay, nowMs, opts = {}) {
+  if (!bay || bay.status !== "V" || bay.meterStatus === "NU") return null;
+
+  const vacantMs =
+    bay.changedTs !== null && bay.changedTs !== undefined && Number.isFinite(bay.changedTs)
+      ? Math.max(0, nowMs - bay.changedTs)
+      : null;
+  const vacantHours = vacantMs !== null ? vacantMs / 3600000 : null;
+
+  let hasActiveSibling = false;
+  if (opts.index && opts.index.byPole && bay.pole) {
+    const siblings = opts.index.byPole.get(bay.pole) || [];
+    hasActiveSibling = siblings.some(
+      (s) =>
+        s.id !== bay.id &&
+        s.meterStatus === "N" &&
+        (s.status === "O" || (Number.isFinite(s.changedTs) && nowMs - s.changedTs < 6 * 3600000))
+    );
+  }
+
+  let tuple = null;
+  if (opts.bayStats) {
+    tuple =
+      opts.bayStats instanceof Map ? opts.bayStats.get(bay.id) : opts.bayStats[bay.id];
+  }
+  const histSuspect = Boolean(Array.isArray(tuple) && tuple.length >= 14 && tuple[13] === 1);
+
+  if (vacantHours !== null && vacantHours >= 24) {
+    const durTxt = vacantHours >= 48 ? `${Math.floor(vacantHours / 24)}d` : `${Math.round(vacantHours)}h`;
+    const reason = hasActiveSibling
+      ? `Vacant continuously for ${durTxt} while sibling bay on Pole ${bay.pole} is active — likely faulty sensor or blocked bay.`
+      : `Vacant continuously for ${durTxt} — likely faulty sensor or blocked space.`;
+    return { reason, vacantHours, histSuspect, hasActiveSibling };
+  }
+
+  if (vacantHours !== null && vacantHours >= 6 && hasActiveSibling) {
+    const reason = `Vacant ${formatDuration(vacantHours * 60)} while sibling bay on Pole ${bay.pole} is active — possible sensor fault or blocked bay.`;
+    return { reason, vacantHours, histSuspect, hasActiveSibling };
+  }
+
+  if (histSuspect) {
+    const yrFree = Number.isFinite(tuple[1]) && tuple[1] >= 0 ? tuple[1] : 90;
+    const reason = `Frequently reports Free (${yrFree}% of 1Y checks) while neighbouring bays stay busy — possible sensor false alarm.`;
+    return { reason, vacantHours, histSuspect, hasActiveSibling };
+  }
+
+  return null;
+}
+
+/**
  * Classifies a single bay with zero wasted Date allocations when hktNow is provided.
- * Tiers: "free" | "prime" | "fresh" | "topup" | "offhours" | "nopark" | "unknown"
+ * Tiers: "free" | "suspect" | "prime" | "fresh" | "topup" | "offhours" | "nopark" | "unknown"
+ * Option B driver labels: Free | Due Soon | Parked | Long Stay
  */
 export function classifyBay(bay, nowMs, opts = {}) {
   const hktNow = opts.hktNow || getHktParts(nowMs);
@@ -696,13 +752,33 @@ export function classifyBay(bay, nowMs, opts = {}) {
   }
 
   if (bay.status === "V") {
-    const elapsedMin = bay.changedTs !== null && bay.changedTs !== undefined
-      ? Math.max(0, (nowMs - bay.changedTs) / 60000)
-      : null;
+    const elapsedMin =
+      bay.changedTs !== null && bay.changedTs !== undefined && Number.isFinite(bay.changedTs)
+        ? Math.max(0, (nowMs - bay.changedTs) / 60000)
+        : null;
+    const suspect = detectSuspectFreeBay(bay, nowMs, opts);
+    if (suspect) {
+      const subText =
+        displayMode === "both"
+          ? suspect.vacantHours !== null && suspect.vacantHours >= 24
+            ? `${Math.floor(suspect.vacantHours / 24)}d?`
+            : "Check"
+          : "";
+      return {
+        tier: "suspect",
+        pillText: "FREE?",
+        subText,
+        statusLabel: "Possible Sensor Issue (Check)",
+        elapsedMin,
+        arrivalHkt: bay.changedTs ? formatHktFull(bay.changedTs, hktNow) : "Vacant",
+        suspectFree: true,
+        suspectReason: suspect.reason,
+      };
+    }
     return {
       tier: "free",
       pillText: "FREE",
-      statusLabel: "Vacant Now",
+      statusLabel: "Free Now",
       elapsedMin,
       arrivalHkt: bay.changedTs ? formatHktFull(bay.changedTs, hktNow) : "Vacant",
     };
@@ -718,7 +794,7 @@ export function classifyBay(bay, nowMs, opts = {}) {
     };
   }
 
-  // Occupied ("O") without valid timestamp -> do NOT fabricate a 0m "Freshly Parked" time!
+  // Occupied ("O") without valid timestamp -> do NOT fabricate a 0m "Parked" time!
   if (bay.changedTs === null || bay.changedTs === undefined || !Number.isFinite(bay.changedTs)) {
     return {
       tier: "unknown",
@@ -750,24 +826,24 @@ export function classifyBay(bay, nowMs, opts = {}) {
   let statusLabel;
   if (batchReset && elapsedMin > primeEnd) {
     tier = "topup";
-    statusLabel = `Overnight · TD Daily Reset (~${pad2(arrHkt.hour)}:${pad2(arrHkt.minute)} AM)`;
+    statusLabel = `Long Stay · Overnight Reset (~${pad2(arrHkt.hour)}:${pad2(arrHkt.minute)} AM)`;
   } else if (elapsedMin >= primeStart && elapsedMin <= primeEnd) {
     tier = "prime";
     const remain = Math.round(lpp - elapsedMin);
     const limitTxt = lpp >= 60 ? `${lpp / 60}h` : `${lpp}m`;
     statusLabel =
       remain >= 0
-        ? `Prime to Wait (~${remain}m to ${limitTxt} limit)`
-        : `Prime to Wait (${Math.abs(remain)}m past limit)`;
+        ? `Due Soon (~${remain}m to ${limitTxt} limit)`
+        : `Due Soon (${Math.abs(remain)}m past limit)`;
   } else if (elapsedMin > primeEnd) {
     tier = "topup";
     statusLabel =
       isPrevDay || elapsedMin >= 720
-        ? "Overnight / Likely HKeMeter Top-Up"
-        : `Likely HKeMeter Top-Up (>${topupGrace}m past limit)`;
+        ? "Long Stay · Overnight / Extended"
+        : `Long Stay (>${topupGrace}m past limit)`;
   } else {
     tier = "fresh";
-    statusLabel = "Freshly Parked";
+    statusLabel = "Parked";
   }
 
   return {
@@ -867,22 +943,21 @@ export class BayStabilityTracker {
 
 /* ============================================================================
    6. O(1) 2D PIXEL COLLISION HASH FOR MARKER LAYOUT
-   Replaces O(N^2) Array.some() collision loop.
+   Tight dynamic 1-ring curb-anchored placement (never drifts >56px/36px).
    ============================================================================ */
-const SPIRAL_OFFSETS = [
-  [0, 0],
-  [46, 0], [-46, 0], [0, -24], [0, 24],
-  [46, -24], [-46, 24], [46, 24], [-46, -24],
-  [92, 0], [-92, 0], [0, -48], [0, 48],
-  [92, -24], [-92, 24], [92, 24], [-92, -24],
-];
-
 export class PixelCollisionHash {
   constructor(minDx = 44, minDy = 23) {
     this.minDx = minDx;
     this.minDy = minDy;
     this.invDx = 1 / minDx;
     this.invDy = 1 / minDy;
+    const sx = Math.min(56, minDx + 2);
+    const sy = Math.min(36, minDy + 2);
+    this.offsets = [
+      [0, 0],
+      [sx, 0], [-sx, 0], [0, -sy], [0, sy],
+      [sx, -sy], [-sx, sy], [sx, sy], [-sx, -sy],
+    ];
     this.buckets = new Map();
   }
 
@@ -924,13 +999,14 @@ export class PixelCollisionHash {
   }
 
   /**
-   * Finds a non-colliding offset for (px, py) in O(1) expected time.
+   * Finds a non-colliding tight 1-ring offset for (px, py) in O(1) expected time.
    * Returns { dx, dy, placed: boolean }.
    */
   place(px, py, allowOverlapFallback = false) {
-    for (let i = 0; i < SPIRAL_OFFSETS.length; i++) {
-      const ox = SPIRAL_OFFSETS[i][0];
-      const oy = SPIRAL_OFFSETS[i][1];
+    const offsets = this.offsets;
+    for (let i = 0; i < offsets.length; i++) {
+      const ox = offsets[i][0];
+      const oy = offsets[i][1];
       if (!this.collides(px + ox, py + oy)) {
         this.insert(px + ox, py + oy);
         return { dx: ox, dy: oy, placed: true };
@@ -942,6 +1018,188 @@ export class PixelCollisionHash {
     }
     return { dx: 0, dy: 0, placed: false };
   }
+}
+
+/* ============================================================================
+   6B. TURNOVER STATS SUMMARY & SMART NEARBY REDIRECT
+   ============================================================================ */
+export function summarizeBayStats(tuple, dow = null) {
+  if (!Array.isArray(tuple) || tuple.length < 13) return null;
+
+  const [
+    yrTurn,
+    yrFree,
+    yrLong,
+    d60Turn,
+    m1Turn,
+    m1Long,
+    d0,
+    d1,
+    d2,
+    d3,
+    d4,
+    d5,
+    d6,
+  ] = tuple;
+  const suspectFree = tuple.length >= 14 && tuple[13] === 1;
+  const byDow = [d0, d1, d2, d3, d4, d5, d6];
+  const todayTurn =
+    dow !== null && dow >= 0 && dow <= 6 && Number.isFinite(byDow[dow]) && byDow[dow] >= 0
+      ? byDow[dow]
+      : -1;
+
+  if (suspectFree) {
+    return {
+      yrTurn,
+      yrFree,
+      yrLong,
+      d60Turn,
+      m1Turn,
+      m1Long,
+      byDow,
+      todayTurn,
+      suspectFree: true,
+      score: -1,
+      rating: "suspect",
+      ratingLabel: "Possible Sensor Issue",
+      ratingDesc: "Shows Free far more often than neighbouring bays — may be a faulty sensor or blocked space.",
+    };
+  }
+
+  const components = [
+    [m1Turn, 0.35],
+    [d60Turn, 0.30],
+    [yrTurn, 0.20],
+    [todayTurn, 0.15],
+  ];
+  let weightedSum = 0;
+  let weightTotal = 0;
+  for (let i = 0; i < components.length; i++) {
+    const val = components[i][0];
+    const w = components[i][1];
+    if (Number.isFinite(val) && val >= 0) {
+      weightedSum += val * w;
+      weightTotal += w;
+    }
+  }
+  const score = weightTotal > 0 ? Math.round(weightedSum / weightTotal) : -1;
+
+  let rating;
+  let ratingLabel;
+  let ratingDesc;
+  if (score >= 65) {
+    rating = "high";
+    ratingLabel = "High Turnover";
+    ratingDesc = "Usually turns over multiple times a day";
+  } else if (score >= 40) {
+    rating = "moderate";
+    ratingLabel = "Moderate Turnover";
+    ratingDesc = "Mix of short stays and longer parkers";
+  } else if (score >= 0) {
+    rating = "low";
+    ratingLabel = "Low Turnover";
+    ratingDesc = "Often occupied for long stretches";
+  } else {
+    rating = "unknown";
+    ratingLabel = "Limited Data";
+    ratingDesc = "Not enough historical samples yet";
+  }
+
+  return {
+    yrTurn,
+    yrFree,
+    yrLong,
+    d60Turn,
+    m1Turn,
+    m1Long,
+    byDow,
+    todayTurn,
+    suspectFree: false,
+    score,
+    rating,
+    ratingLabel,
+    ratingDesc,
+  };
+}
+
+export function haversineMeters(lat1, lng1, lat2, lng2) {
+  const R = 6371000;
+  const toRad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * toRad;
+  const dLng = (lng2 - lng1) * toRad;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+export function findNearbyAlternatives(index, originLat, originLng, nowMs, opts = {}) {
+  if (!index || !Number.isFinite(originLat) || !Number.isFinite(originLng)) return [];
+
+  const excludeBayId = opts.excludeBayId ? String(opts.excludeBayId).toUpperCase() : null;
+  const maxRadiusMeters = opts.maxRadiusMeters !== undefined ? opts.maxRadiusMeters : 500;
+  const limit = opts.limit !== undefined ? opts.limit : 3;
+  const vehicleType = opts.vehicleType !== undefined ? opts.vehicleType : "A";
+  const lppFilter = opts.lppFilter !== undefined ? opts.lppFilter : "ALL";
+  const waitWindow = opts.waitWindow !== undefined ? opts.waitWindow : 20;
+  const topupGrace = opts.topupGrace !== undefined ? opts.topupGrace : TOPUP_GRACE_MIN;
+  const displayMode = opts.displayMode || "both";
+  const hktNow = opts.hktNow || getHktParts(nowMs);
+  const bayStats = opts.bayStats || null;
+
+  const dLat = maxRadiusMeters / 111320;
+  const cosLat = Math.max(0.2, Math.cos((originLat * Math.PI) / 180));
+  const dLng = maxRadiusMeters / (111320 * cosLat);
+
+  const candidates = index.queryBBox(
+    originLat - dLat,
+    originLat + dLat,
+    originLng - dLng,
+    originLng + dLng,
+    vehicleType,
+    lppFilter
+  );
+
+  const clsOpts = { hktNow, waitWindow, topupGrace, displayMode, index, bayStats };
+  const ranked = [];
+
+  for (let i = 0; i < candidates.length; i++) {
+    const bay = candidates[i];
+    if (excludeBayId && bay.id.toUpperCase() === excludeBayId) continue;
+
+    const distMeters = haversineMeters(originLat, originLng, bay.lat, bay.lng);
+    if (distMeters > maxRadiusMeters) continue;
+
+    const cls = classifyBay(bay, nowMs, clsOpts);
+    if (cls.tier !== "free" && cls.tier !== "prime") continue;
+
+    let tuple = null;
+    if (bayStats) {
+      tuple = bayStats instanceof Map ? bayStats.get(bay.id) : bayStats[bay.id];
+    }
+    const stats = summarizeBayStats(tuple, hktNow.dow);
+    if (stats && stats.suspectFree) continue;
+
+    const rankScore =
+      (cls.tier === "free" ? 1000 : 500) +
+      (cls.tier === "prime"
+        ? Math.max(0, 60 - Math.abs((bay.lpp || 120) - (cls.elapsedMin || 0))) * 2
+        : 0) -
+      distMeters * 0.8 +
+      (stats && stats.score >= 0 ? stats.score * 1.5 : 50);
+
+    ranked.push({
+      bay,
+      cls,
+      distMeters: Math.round(distMeters),
+      walkMins: Math.max(1, Math.round(distMeters / 80)),
+      stats,
+      rankScore,
+    });
+  }
+
+  ranked.sort((a, b) => b.rankScore - a.rankScore);
+  return ranked.slice(0, limit);
 }
 
 /* ============================================================================
@@ -1009,7 +1267,7 @@ export const REAL_HK_BAYS = [
   { id: "2729B", pole: "2729", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274377, lng: 114.183331, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 116 } },
   { id: "2730A", pole: "2730", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274324, lng: 114.183356, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 28 } },
   { id: "2730B", pole: "2730", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274283, lng: 114.183375, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 162 } },
-  { id: "2731A", pole: "2731", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274233, lng: 114.183398, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "V", minsAgo: 12 } },
+  { id: "2731A", pole: "2731", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274233, lng: 114.183398, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "V", minsAgo: 2160 } },
   { id: "2731B", pole: "2731", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274190, lng: 114.183419, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 85 } },
   { id: "2732A", pole: "2732", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274141, lng: 114.183444, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 860 } },
   { id: "2733A", pole: "2733", district: "Wan Chai", districtTc: "灣仔", subDistrict: "Happy Valley", subDistrictTc: "跑馬地", street: "WONG NAI CHUNG ROAD", streetTc: "黃泥涌道", section: "HAPPY VALLEY RACECOURSE", sectionTc: "跑馬地馬場", lat: 22.274118, lng: 114.183361, vt: "A", lpp: 30, op: "D", tu: 15, pu: 4.0, demo: { status: "O", minsAgo: 22 } },
