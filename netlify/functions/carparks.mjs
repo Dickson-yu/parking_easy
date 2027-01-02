@@ -17,6 +17,8 @@ let infoExpiresAt = 0;
 let cachedVacancy = null;
 let vacExpiresAt = 0;
 let cachedNormalized = null;
+let cachedBodyFresh = "";
+let cachedBodyStale = "";
 let lastUpdatedAt = 0;
 let inflight = null;
 
@@ -27,18 +29,37 @@ function makeTimeoutSignal(timeoutMs) {
   return undefined;
 }
 
+function buildSerializedBodies(carparks, updatedAt) {
+  cachedBodyFresh = JSON.stringify({
+    ok: true,
+    source: "DATA.GOV.HK",
+    stale: false,
+    updatedAt,
+    count: carparks.length,
+    carparks,
+  });
+  cachedBodyStale = JSON.stringify({
+    ok: true,
+    source: "DATA.GOV.HK",
+    stale: true,
+    updatedAt,
+    count: carparks.length,
+    carparks,
+  });
+}
+
 async function ensureFreshCarparks(fetchImpl = fetch) {
   const now = Date.now();
   const needInfo = !cachedInfoZh || now >= infoExpiresAt;
   const needVac = !cachedVacancy || now >= vacExpiresAt;
 
-  if (!needInfo && !needVac && cachedNormalized) {
-    return { carparks: cachedNormalized, stale: false, updatedAt: lastUpdatedAt };
+  if (!needInfo && !needVac && cachedBodyFresh) {
+    return { body: cachedBodyFresh, stale: false, updatedAt: lastUpdatedAt };
   }
 
   if (inflight) {
     await inflight;
-    return { carparks: cachedNormalized || [], stale: false, updatedAt: lastUpdatedAt };
+    return { body: cachedBodyFresh, stale: false, updatedAt: lastUpdatedAt };
   }
 
   inflight = (async () => {
@@ -72,14 +93,15 @@ async function ensureFreshCarparks(fetchImpl = fetch) {
     if (needVac) vacExpiresAt = doneAt + VAC_TTL_MS;
     cachedNormalized = normalizeCarparksPayload(cachedInfoZh, cachedInfoEn, cachedVacancy);
     lastUpdatedAt = doneAt;
+    buildSerializedBodies(cachedNormalized, lastUpdatedAt);
   })();
 
   try {
     await inflight;
-    return { carparks: cachedNormalized || [], stale: false, updatedAt: lastUpdatedAt };
+    return { body: cachedBodyFresh, stale: false, updatedAt: lastUpdatedAt };
   } catch (err) {
-    if (cachedNormalized && cachedNormalized.length > 0) {
-      return { carparks: cachedNormalized, stale: true, updatedAt: lastUpdatedAt };
+    if (cachedBodyStale) {
+      return { body: cachedBodyStale, stale: true, updatedAt: lastUpdatedAt };
     }
     throw err;
   } finally {
@@ -103,14 +125,7 @@ export async function handler(event) {
     return {
       statusCode: 200,
       headers,
-      body: JSON.stringify({
-        ok: true,
-        source: "DATA.GOV.HK",
-        stale: res.stale,
-        updatedAt: res.updatedAt,
-        count: res.carparks.length,
-        carparks: res.carparks,
-      }),
+      body: res.body,
     };
   } catch (err) {
     return {
