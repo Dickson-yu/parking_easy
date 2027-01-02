@@ -8,22 +8,29 @@ import {
   MAX_SHORTCUTS,
   OPERATING_SCHEDULES,
   PixelCollisionHash,
+  REAL_HK_DEMO_CARPARKS,
   SpatialBayIndex,
   addMeterPayment,
   aggregateGroups,
   buildDemoBays,
   classifyBay,
+  computeMeterStayPlan,
+  computeStayEndMs,
   detectSuspectFreeBay,
+  estimateCarparkStayCost,
   evaluateOperatingStatus,
   evaluateShortcutAlerts,
+  findBayHopCandidates,
   findNearbyAlternatives,
   formatDuration,
   formatRate,
+  generateSmartStayPlans,
   getHktParts,
   getMeterTimerSnapshot,
   haversineMeters,
   isBatchResetTimestamp,
   mergeSpaceAndOccupancy,
+  normalizeCarparksPayload,
   parseCsvLine,
   parseHktCsvTimestamp,
   parseOccupancyCsv,
@@ -1086,6 +1093,196 @@ await test("Simple Parking Meter Timer: tracks paid times, remaining minutes, HK
   assert.equal(snapExp.remainingMins, 0);
   assert.equal(snapExp.overdueMins, 12);
   assert.equal(snapExp.countdownText, "00:00");
+});
+
+await test("Smart Stay computeStayEndMs resolves hours and overnight (default 08:00 & custom)", () => {
+  const eve = hktEpoch(2026, 12, 30, 19, 0); // Wed 19:00 HKT
+  const end4h = computeStayEndMs(eve, "hours", 4);
+  assert.equal(end4h - eve, 4 * 3600000);
+
+  const endOvDefault = computeStayEndMs(eve, "overnight", 4, "08:00");
+  const pDef = getHktParts(endOvDefault);
+  assert.equal(pDef.day, 31);
+  assert.equal(pDef.hour, 8);
+  assert.equal(pDef.minute, 0);
+
+  const endOvCustom = computeStayEndMs(eve, "overnight", 4, "09:30");
+  const pCus = getHktParts(endOvCustom);
+  assert.equal(pCus.day, 31);
+  assert.equal(pCus.hour, 9);
+  assert.equal(pCus.minute, 30);
+
+  // Late night 01:00 AM -> overnight 08:00 is same calendar day
+  const late = hktEpoch(2026, 12, 31, 1, 0);
+  const endSameDay = computeStayEndMs(late, "overnight", 4, "08:00");
+  const pSame = getHktParts(endSameDay);
+  assert.equal(pSame.day, 31);
+  assert.equal(pSame.hour, 8);
+});
+
+await test("Smart Stay computeMeterStayPlan handles free-period bridging, HKeMeter relay hops, and no-parking", () => {
+  // 1. Free-period bridging: 18:00 -> next morning 08:00 on Sched H (ends 20:00, 2h meter, $4/15m)
+  const bayH = { id: "H1", lpp: 120, op: "H", tu: 15, pu: 4.0 };
+  const s1 = hktEpoch(2026, 12, 30, 18, 0);
+  const e1 = hktEpoch(2026, 12, 31, 8, 0);
+  const bridge = computeMeterStayPlan(bayH, s1, e1);
+  assert.equal(bridge.bridgesToFree, true);
+  assert.equal(bridge.hopCount, 0);
+  assert.equal(bridge.totalCost, 32); // 120m / 15m * $4 = $32
+  assert.equal(bridge.hitsNoParking, false);
+  assert.ok(bridge.steps.some((st) => st.action === "free"));
+
+  // 2. Daytime 6h stay: 14:00 -> 20:00 on Sched H -> Pay (14-16) + Topup (16-18) + Hop (18-20) = $96, 1 hop
+  const s2 = hktEpoch(2026, 12, 30, 14, 0);
+  const e2 = hktEpoch(2026, 12, 30, 20, 0);
+  const relay = computeMeterStayPlan(bayH, s2, e2);
+  assert.equal(relay.hopCount, 1);
+  assert.equal(relay.totalCost, 96);
+  assert.deepEqual(
+    relay.steps.map((st) => st.action),
+    ["pay", "topup", "hop"]
+  );
+
+  // 3. No-parking detection on Sched S (Mon-Fri 08-17 no_parking)
+  const bayS = { id: "S1", lpp: 120, op: "S", tu: 15, pu: 4.0 };
+  const noPk = computeMeterStayPlan(bayS, hktEpoch(2026, 12, 30, 15, 0), hktEpoch(2026, 12, 30, 19, 0));
+  assert.equal(noPk.hitsNoParking, true);
+
+  // 4. All-day free on HK Public Holiday for Sched A -> $0
+  const bayA = { id: "A1", lpp: 120, op: "A", tu: 15, pu: 4.0 };
+  const ph = computeMeterStayPlan(bayA, hktEpoch(2027, 1, 1, 12, 0), hktEpoch(2027, 1, 1, 16, 0));
+  assert.equal(ph.totalCost, 0);
+  assert.equal(ph.hopCount, 0);
+  assert.equal(ph.bridgesToFree, true);
+});
+
+await test("normalizeCarparksPayload & estimateCarparkStayCost handle priced, night-park, and unpriced carparks", () => {
+  const infoZh = {
+    results: [
+      {
+        park_Id: "100",
+        name: "測試廣場",
+        displayAddress: "銅鑼灣測試道1號",
+        district: "灣仔區",
+        latitude: 22.278,
+        longitude: 114.182,
+        opening_status: "OPEN",
+        privateCar: {
+          hourlyCharges: [{ price: 30, type: "hourly" }],
+          dayNightParks: [{ price: 90, type: "night-park", periodStart: "22:00", periodEnd: "08:00" }],
+        },
+      },
+      {
+        park_Id: "101",
+        name: "無價停車場",
+        displayAddress: "跑馬地某街",
+        district: "灣仔區",
+        latitude: 22.274,
+        longitude: 114.183,
+        opening_status: "OPEN",
+        privateCar: {},
+      },
+    ],
+  };
+  const infoEn = {
+    results: [
+      { park_Id: "100", name: "Test Plaza", displayAddress: "1 Test Rd" },
+      { park_Id: "101", name: "Unpriced Park", displayAddress: "HV St" },
+    ],
+  };
+  const vac = {
+    results: [
+      { park_Id: "100", privateCar: [{ vacancy: 18, lastupdate: "2027-01-02 12:00:00" }] },
+      { park_Id: "101", privateCar: [{ vacancy: 5, lastupdate: "2027-01-02 12:00:00" }] },
+    ],
+  };
+
+  const cps = normalizeCarparksPayload(infoZh, infoEn, vac);
+  assert.equal(cps.length, 2);
+  assert.equal(cps[0].nameTc, "測試廣場");
+  assert.equal(cps[0].nameEn, "Test Plaza");
+  assert.equal(cps[0].vacancy, 18);
+  assert.equal(cps[0].hourlyRate, 30);
+  assert.equal(cps[0].nightParkRate, 90);
+  assert.equal(cps[1].hourlyRate, null);
+
+  const s = hktEpoch(2026, 12, 30, 14, 0);
+  const est4h = estimateCarparkStayCost(cps[0], s, s + 4 * 3600000, "hours");
+  assert.equal(est4h.known, true);
+  assert.equal(est4h.totalCost, 120);
+
+  const estNight = estimateCarparkStayCost(cps[0], hktEpoch(2026, 12, 30, 22, 0), hktEpoch(2026, 12, 31, 8, 0), "overnight");
+  assert.equal(estNight.known, true);
+  assert.equal(estNight.totalCost, 90);
+  assert.equal(estNight.usedNightPark, true);
+
+  const estUnk = estimateCarparkStayCost(cps[1], s, s + 4 * 3600000, "hours");
+  assert.equal(estUnk.known, false);
+  assert.equal(estUnk.totalCost, null);
+});
+
+await test("generateSmartStayPlans returns Top-3 ranked plans, excludes suspect sensors, and ranks unpriced carparks last", () => {
+  const now = hktEpoch(2026, 12, 30, 18, 0);
+  const end = hktEpoch(2026, 12, 31, 8, 0);
+  const bays = buildDemoBays(now);
+  // Add a Sched H 2h free bay nearby (bridges to free at 20:00) and a suspect stuck bay
+  bays.push({
+    id: "9990A", pole: "9990", district: "Wan Chai", districtTc: "灣仔",
+    subDistrict: "Happy Valley", subDistrictTc: "跑馬地",
+    street: "SPORTS ROAD", streetTc: "體育道", section: "", sectionTc: "",
+    lat: 22.2741, lng: 114.1831, vt: "A", lpp: 120, op: "H", tu: 15, pu: 4.0,
+    meterStatus: "N", status: "V", changedTs: now - 5 * 60000,
+  });
+  bays.push({
+    id: "9999S", pole: "9999", district: "Wan Chai", districtTc: "灣仔",
+    subDistrict: "Happy Valley", subDistrictTc: "跑馬地",
+    street: "GHOST STREET", streetTc: "鬼街", section: "", sectionTc: "",
+    lat: 22.2740, lng: 114.1830, vt: "A", lpp: 120, op: "H", tu: 15, pu: 4.0,
+    meterStatus: "N", status: "V", changedTs: now - 48 * 3600000, // 48h stuck -> suspect
+  });
+  const idx = new SpatialBayIndex(bays);
+  const res = generateSmartStayPlans({
+    targetLat: 22.2742,
+    targetLng: 114.1833,
+    startMs: now,
+    endMs: end,
+    stayMode: "overnight",
+    maxWalkMeters: 800,
+    vehicleType: "A",
+    index: idx,
+    carparks: REAL_HK_DEMO_CARPARKS,
+    lang: "zh",
+  });
+
+  assert.equal(res.plans.length, 3);
+  assert.ok(!res.plans.some((p) => p.bay && p.bay.id === "9999S"), "Suspect bay must be excluded");
+  // Free-period bridging 2h meter should be ranked #1
+  assert.equal(res.plans[0].kind, "bridge");
+  // Any unpriced carpark must come strictly after priced plans
+  const firstUnpriced = res.plans.findIndex((p) => !p.priceKnown);
+  if (firstUnpriced !== -1) {
+    assert.ok(res.plans.slice(firstUnpriced).every((p) => !p.priceKnown));
+  }
+});
+
+await test("findBayHopCandidates returns 200m real free/due-soon bays (excluding suspect) + carpark fallback", () => {
+  const now = hktEpoch(2026, 12, 30, 14, 0);
+  const bays = buildDemoBays(now);
+  const idx = new SpatialBayIndex(bays);
+  // Around Wong Nai Chung Road (2729A), exclude 2729A; 2731A is 36h vacant (suspect) and must be excluded
+  const res = findBayHopCandidates(22.274418, 114.183312, "2729A", now, {
+    index: idx,
+    carparks: REAL_HK_DEMO_CARPARKS,
+    vehicleType: "A",
+    maxBayDist: 200,
+    maxCarparkDist: 450,
+    lang: "zh",
+  });
+
+  assert.ok(res.bays.length >= 1, "Should find at least 1 nearby free/due-soon bay");
+  assert.ok(!res.bays.some((b) => b.bay.id === "2729A"), "Should exclude current bay");
+  assert.ok(!res.bays.some((b) => b.bay.id === "2731A"), "Should exclude suspect 36h-vacant bay");
+  assert.ok(res.carparks.length >= 1, "Should include nearby carpark fallback");
 });
 
 console.log(`\n========================================`);

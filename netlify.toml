@@ -12,6 +12,12 @@
   status = 200
   force = true
 
+[[redirects]]
+  from = "/api/carparks"
+  to = "/.netlify/functions/carparks"
+  status = 200
+  force = true
+
 [[headers]]
   for = "/*"
   [headers.values]

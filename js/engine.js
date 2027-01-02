@@ -1383,6 +1383,8 @@ export const DEFAULT_METER_TIMER = Object.freeze({
   active: false,
   bayId: "",
   bayLabel: "",
+  bayLat: null,
+  bayLng: null,
   lpp: 120, // 30 | 60 | 120 minutes
   maxTopups: 1, // HK HKeMeter standard: 1 initial payment + 1 remote top-up
   startedAt: 0,
@@ -1390,11 +1392,13 @@ export const DEFAULT_METER_TIMER = Object.freeze({
   paidCount: 0,
   totalPaidMins: 0,
   history: [], // [{ at: epochMs, mins: number }]
+  planSteps: [], // Optional Smart Stay timeline steps [{ atMs, endMs, action, mins, cost }]
+  planEndMs: 0,
 });
 
 export function sanitizeMeterTimer(raw) {
   if (!raw || typeof raw !== "object") {
-    return { ...DEFAULT_METER_TIMER, history: [] };
+    return { ...DEFAULT_METER_TIMER, history: [], planSteps: [] };
   }
   const lpp = [30, 60, 120].includes(Number(raw.lpp)) ? Number(raw.lpp) : 120;
   const maxTopups = Number.isInteger(raw.maxTopups) && raw.maxTopups >= 0 && raw.maxTopups <= 5
@@ -1407,16 +1411,33 @@ export function sanitizeMeterTimer(raw) {
   const expiresAt = active ? raw.expiresAt : 0;
   const bayId = typeof raw.bayId === "string" ? raw.bayId.trim().toUpperCase().slice(0, 16) : "";
   const bayLabel = typeof raw.bayLabel === "string" ? raw.bayLabel.trim().slice(0, 48) : "";
+  const bayLat = Number.isFinite(Number(raw.bayLat)) && Number(raw.bayLat) !== 0 ? Number(raw.bayLat) : null;
+  const bayLng = Number.isFinite(Number(raw.bayLng)) && Number(raw.bayLng) !== 0 ? Number(raw.bayLng) : null;
   const history = active && Array.isArray(raw.history)
     ? raw.history
         .filter((h) => h && Number.isFinite(h.at) && Number.isFinite(h.mins) && h.mins > 0)
         .slice(-12)
         .map((h) => ({ at: h.at, mins: Math.round(h.mins) }))
     : [];
+  const planSteps = Array.isArray(raw.planSteps)
+    ? raw.planSteps
+        .filter((s) => s && Number.isFinite(s.atMs) && typeof s.action === "string")
+        .slice(0, 16)
+        .map((s) => ({
+          atMs: s.atMs,
+          endMs: Number.isFinite(s.endMs) ? s.endMs : s.atMs,
+          action: s.action,
+          mins: Number.isFinite(s.mins) ? Math.round(s.mins) : 0,
+          cost: Number.isFinite(s.cost) ? Number(s.cost) : 0,
+        }))
+    : [];
+  const planEndMs = Number.isFinite(raw.planEndMs) && raw.planEndMs > 0 ? raw.planEndMs : 0;
   return {
     active,
     bayId,
     bayLabel,
+    bayLat,
+    bayLng,
     lpp,
     maxTopups,
     startedAt,
@@ -1424,6 +1445,8 @@ export function sanitizeMeterTimer(raw) {
     paidCount,
     totalPaidMins,
     history,
+    planSteps,
+    planEndMs,
   };
 }
 
@@ -1517,6 +1540,654 @@ export function getMeterTimerSnapshot(timer, nowMs) {
 }
 
 
+
+/* ============================================================================
+   6F. SMART STAY PLANNER, FREE-PERIOD BRIDGING & CARPARK COMPARISON ENGINE
+   ============================================================================ */
+export function computeStayEndMs(startMs, stayMode = "hours", durationHours = 4, customEndHHMM = "08:00") {
+  const safeStart = Number.isFinite(startMs) ? startMs : Date.now();
+  if (stayMode === "overnight") {
+    const match = typeof customEndHHMM === "string" ? /^(\d{1,2}):(\d{2})$/.exec(customEndHHMM.trim()) : null;
+    const targetH = match ? Math.max(0, Math.min(23, parseInt(match[1], 10))) : 8;
+    const targetM = match ? Math.max(0, Math.min(59, parseInt(match[2], 10))) : 0;
+    const targetMins = targetH * 60 + targetM;
+    const hkt = getHktParts(safeStart);
+    const addDays = hkt.minsOfDay < targetMins ? 0 : 1;
+    const utcMs = Date.UTC(hkt.year, hkt.month - 1, hkt.day + addDays, targetH - 8, targetM, 0);
+    // Guard against < 30 min edge case
+    return utcMs - safeStart < 30 * 60000 ? utcMs + 86400000 : utcMs;
+  }
+  const hrs = Math.max(1, Math.min(12, Number(durationHours) || 4));
+  return safeStart + Math.round(hrs * 3600000);
+}
+
+/**
+ * Simulates parking at a specific meter bay from startMs to endMs under
+ * official TD operating schedules and HKeMeter rules (1 initial + 1 remote top-up per bay).
+ */
+export function computeMeterStayPlan(bay, startMs, endMs) {
+  const lpp = bay && Number.isFinite(bay.lpp) && bay.lpp > 0 ? bay.lpp : 120;
+  const tu = bay && Number.isFinite(bay.tu) && bay.tu > 0 ? bay.tu : 15;
+  const pu = bay && Number.isFinite(bay.pu) && bay.pu >= 0 ? bay.pu : 4.0;
+  const op = (bay && bay.op) || "D";
+
+  const totalMins = Math.max(15, Math.min(24 * 60, Math.round((endMs - startMs) / 60000)));
+  const SLOT_MINS = 15;
+  const slotCount = Math.ceil(totalMins / SLOT_MINS);
+
+  let meteredMins = 0;
+  let freeMins = 0;
+  let hitsNoParking = false;
+  let noParkingAtMs = null;
+  let nextFreeStartMs = null;
+
+  // Build contiguous status segments
+  const segments = [];
+  let curSeg = null;
+  for (let i = 0; i < slotCount; i++) {
+    const t0 = startMs + i * SLOT_MINS * 60000;
+    const t1 = Math.min(endMs, t0 + SLOT_MINS * 60000);
+    const dur = Math.max(1, Math.round((t1 - t0) / 60000));
+    const status = evaluateOperatingStatus(op, t0);
+    if (status === "metered") meteredMins += dur;
+    else if (status === "free_offhours") {
+      freeMins += dur;
+      if (nextFreeStartMs === null && meteredMins > 0) {
+        nextFreeStartMs = t0;
+      }
+    } else if (status === "no_parking") {
+      hitsNoParking = true;
+      if (noParkingAtMs === null) noParkingAtMs = t0;
+    }
+
+    if (curSeg && curSeg.status === status) {
+      curSeg.endMs = t1;
+      curSeg.mins += dur;
+    } else {
+      curSeg = { status, startMs: t0, endMs: t1, mins: dur };
+      segments.push(curSeg);
+    }
+  }
+
+  const steps = [];
+  let totalCost = 0;
+  let totalPaidMins = 0;
+  let hopCount = 0;
+  let sessionsOnBay = 0;
+
+  for (let s = 0; s < segments.length; s++) {
+    const seg = segments[s];
+    if (seg.status === "free_offhours") {
+      steps.push({
+        atMs: seg.startMs,
+        endMs: seg.endMs,
+        action: "free",
+        mins: seg.mins,
+        cost: 0,
+      });
+      // Free period resets HKeMeter consecutive session cap for subsequent metered blocks
+      sessionsOnBay = 0;
+      continue;
+    }
+    if (seg.status === "no_parking") {
+      steps.push({
+        atMs: seg.startMs,
+        endMs: seg.endMs,
+        action: "no_parking",
+        mins: seg.mins,
+        cost: 0,
+      });
+      sessionsOnBay = 0;
+      continue;
+    }
+
+    // Metered block: allocate HKeMeter sessions (1 initial + 1 remote top-up per bay)
+    let cursor = seg.startMs;
+    while (cursor < seg.endMs) {
+      const remMins = Math.ceil((seg.endMs - cursor) / 60000);
+      if (remMins <= 0) break;
+
+      let action = "pay";
+      if (sessionsOnBay >= 2) {
+        hopCount += 1;
+        sessionsOnBay = 0;
+        action = "hop";
+      } else if (sessionsOnBay === 1) {
+        action = "topup";
+      }
+
+      const rawSession = Math.min(lpp, remMins);
+      const billedMins = Math.min(lpp, Math.max(tu, Math.ceil(rawSession / tu) * tu));
+      const cost = Number(((billedMins / tu) * pu).toFixed(2));
+      const stepEnd = Math.min(seg.endMs, cursor + billedMins * 60000);
+
+      steps.push({
+        atMs: cursor,
+        endMs: stepEnd,
+        action,
+        mins: billedMins,
+        cost,
+      });
+
+      totalCost += cost;
+      totalPaidMins += billedMins;
+      sessionsOnBay += 1;
+      cursor = stepEnd;
+    }
+  }
+
+  const bridgesToFree =
+    !hitsNoParking &&
+    freeMins >= 60 &&
+    (meteredMins === 0 || (nextFreeStartMs !== null && hopCount === 0));
+
+  return {
+    totalCost: Number(totalCost.toFixed(2)),
+    totalPaidMins,
+    meteredMins,
+    freeMins,
+    hopCount,
+    hitsNoParking,
+    noParkingAtMs,
+    nextFreeStartMs,
+    bridgesToFree,
+    steps,
+  };
+}
+
+/**
+ * Normalizes DATA.GOV.HK TD carpark info + vacancy JSON payloads into compact objects.
+ */
+export function normalizeCarparksPayload(infoZh, infoEn, vacancyJson) {
+  const zhList = (infoZh && Array.isArray(infoZh.results) && infoZh.results) || [];
+  const enList = (infoEn && Array.isArray(infoEn.results) && infoEn.results) || [];
+  const vacList = (vacancyJson && Array.isArray(vacancyJson.results) && vacancyJson.results) || [];
+
+  const enById = new Map();
+  for (let i = 0; i < enList.length; i++) {
+    const item = enList[i];
+    if (item && item.park_Id) enById.set(String(item.park_Id), item);
+  }
+
+  const vacById = new Map();
+  for (let i = 0; i < vacList.length; i++) {
+    const item = vacList[i];
+    if (!item || !item.park_Id) continue;
+    const pc = Array.isArray(item.privateCar) && item.privateCar[0] ? item.privateCar[0] : null;
+    if (pc) {
+      vacById.set(String(item.park_Id), {
+        vacancy: Number.isFinite(Number(pc.vacancy)) ? Number(pc.vacancy) : -1,
+        vacancyType: pc.vacancy_type || "A",
+        lastUpdate: pc.lastupdate || "",
+      });
+    }
+  }
+
+  const baseList = zhList.length > 0 ? zhList : enList;
+  const out = [];
+  for (let i = 0; i < baseList.length; i++) {
+    const row = baseList[i];
+    if (!row || !row.park_Id) continue;
+    const id = String(row.park_Id);
+    const lat = Number(row.latitude);
+    const lng = Number(row.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+    if (lat < 22.1 || lat > 22.62 || lng < 113.78 || lng > 114.5) continue;
+
+    const en = enById.get(id) || null;
+    const vac = vacById.get(id) || null;
+    const pcInfo = row.privateCar || (en && en.privateCar) || null;
+
+    let hourlyRate = null;
+    if (pcInfo && Array.isArray(pcInfo.hourlyCharges) && pcInfo.hourlyCharges.length > 0) {
+      const prices = pcInfo.hourlyCharges
+        .map((c) => Number(c && c.price))
+        .filter((p) => Number.isFinite(p) && p > 0);
+      if (prices.length > 0) hourlyRate = Math.min(...prices);
+    }
+
+    let nightParkRate = null;
+    let nightParkWindow = "";
+    if (pcInfo && Array.isArray(pcInfo.dayNightParks) && pcInfo.dayNightParks.length > 0) {
+      const nights = pcInfo.dayNightParks.filter(
+        (p) => p && String(p.type || "").toLowerCase().includes("night") && Number(p.price) > 0
+      );
+      if (nights.length > 0) {
+        nights.sort((a, b) => Number(a.price) - Number(b.price));
+        nightParkRate = Number(nights[0].price);
+        if (nights[0].periodStart && nights[0].periodEnd) {
+          nightParkWindow = `${nights[0].periodStart}–${nights[0].periodEnd}`;
+        }
+      }
+    }
+
+    out.push({
+      id,
+      nameTc: (zhList.length > 0 ? row.name : en && en.name) || row.name || "",
+      nameEn: (en && en.name) || row.name || "",
+      addressTc: (zhList.length > 0 ? row.displayAddress : "") || "",
+      addressEn: (en && en.displayAddress) || row.displayAddress || "",
+      districtTc: (zhList.length > 0 ? row.district : "") || "",
+      districtEn: (en && en.district) || row.district || "",
+      lat,
+      lng,
+      openingStatus: String(row.opening_status || "OPEN").toUpperCase(),
+      vacancy: vac ? vac.vacancy : -1,
+      lastUpdate: vac ? vac.lastUpdate : "",
+      hourlyRate,
+      nightParkRate,
+      nightParkWindow,
+    });
+  }
+  return out;
+}
+
+export function estimateCarparkStayCost(cp, startMs, endMs, stayMode = "hours") {
+  if (!cp) return { known: false, totalCost: null, hourlyRate: null, usedNightPark: false };
+  const hours = Math.max(1, Math.ceil((endMs - startMs) / 3600000));
+  const hourly = Number.isFinite(cp.hourlyRate) && cp.hourlyRate > 0 ? cp.hourlyRate : null;
+  const night = Number.isFinite(cp.nightParkRate) && cp.nightParkRate > 0 ? cp.nightParkRate : null;
+
+  if (stayMode === "overnight" && night !== null) {
+    if (hourly === null || night <= hourly * hours) {
+      return { known: true, totalCost: night, hourlyRate: hourly, usedNightPark: true };
+    }
+  }
+  if (hourly !== null) {
+    return { known: true, totalCost: Math.round(hourly * hours), hourlyRate: hourly, usedNightPark: false };
+  }
+  return { known: false, totalCost: null, hourlyRate: null, usedNightPark: false };
+}
+
+/**
+ * Generates Top-3 Smart Stay plans around (targetLat, targetLng):
+ * Combines free-period bridging, HKeMeter 2h relay, and nearby hourly car parks.
+ * Automatically boosts 2h meters, non-no-parking bays, and healthy turnover; excludes suspect sensors.
+ */
+export function generateSmartStayPlans(opts = {}) {
+  const {
+    targetLat,
+    targetLng,
+    startMs = Date.now(),
+    endMs = startMs + 4 * 3600000,
+    stayMode = "hours",
+    maxWalkMeters = 400,
+    vehicleType = "A",
+    index,
+    carparks = [],
+    bayStats = null,
+    waitWindow = 20,
+    topupGrace = TOPUP_GRACE_MIN,
+    lang = "zh",
+  } = opts;
+
+  if (!Number.isFinite(targetLat) || !Number.isFinite(targetLng)) {
+    return { plans: [], meta: { candidateBays: 0, candidateCarparks: 0, startMs, endMs, durationMins: 0 } };
+  }
+
+  const hktNow = getHktParts(startMs);
+  const cosLat = Math.max(0.2, Math.cos((targetLat * Math.PI) / 180));
+  const latDelta = maxWalkMeters / 111320;
+  const lngDelta = maxWalkMeters / (111320 * cosLat);
+
+  const classifyOpts = {
+    hktNow,
+    waitWindow,
+    topupGrace,
+    index,
+    bayStats,
+    lang,
+  };
+
+  // 1. Gather candidate meter bays within maxWalkMeters, grouped by (street + lpp + op)
+  const rawBays = index
+    ? index.queryBBox(
+        targetLat - latDelta,
+        targetLat + latDelta,
+        targetLng - lngDelta,
+        targetLng + lngDelta,
+        vehicleType || "ALL",
+        "ALL"
+      )
+    : [];
+
+  const streetGroups = new Map();
+  let candidateBays = 0;
+
+  for (let i = 0; i < rawBays.length; i++) {
+    const bay = rawBays[i];
+    if (vehicleType && vehicleType !== "ALL" && bay.vt !== vehicleType) continue;
+    if (bay.meterStatus === "NU") continue;
+
+    const distMeters = Math.round(haversineMeters(targetLat, targetLng, bay.lat, bay.lng));
+    if (distMeters > maxWalkMeters) continue;
+
+    const cls = classifyBay(bay, startMs, classifyOpts);
+    // Exclude suspect sensors and currently no-parking bays
+    if (cls.tier === "suspect" || cls.tier === "nopark") continue;
+    candidateBays += 1;
+
+    const stats = bayStats && bayStats[bay.id] ? summarizeBayStats(bayStats[bay.id], hktNow.dow, lang) : null;
+    const turnoverPct = stats && Number.isFinite(stats.rate30) ? stats.rate30 : stats && Number.isFinite(stats.rate60) ? stats.rate60 : -1;
+
+    const groupKey = `${bay.street || bay.id}|${bay.lpp}|${bay.op}`;
+    const tierRank =
+      cls.tier === "free" ? 0 : cls.tier === "offhours" ? 1 : cls.tier === "prime" ? 2 : cls.tier === "fresh" ? 3 : 4;
+
+    let grp = streetGroups.get(groupKey);
+    if (!grp) {
+      grp = {
+        groupKey,
+        bestBay: bay,
+        bestCls: cls,
+        bestDist: distMeters,
+        bestTierRank: tierRank,
+        bestTurnover: turnoverPct,
+        freeCount: 0,
+        primeCount: 0,
+        totalCount: 0,
+      };
+      streetGroups.set(groupKey, grp);
+    }
+    grp.totalCount += 1;
+    if (cls.tier === "free") grp.freeCount += 1;
+    else if (cls.tier === "prime") grp.primeCount += 1;
+
+    const isBetterRep =
+      tierRank < grp.bestTierRank ||
+      (tierRank === grp.bestTierRank && distMeters < grp.bestDist) ||
+      (tierRank === grp.bestTierRank && distMeters === grp.bestDist && turnoverPct > grp.bestTurnover);
+    if (isBetterRep) {
+      grp.bestBay = bay;
+      grp.bestCls = cls;
+      grp.bestDist = distMeters;
+      grp.bestTierRank = tierRank;
+      grp.bestTurnover = turnoverPct;
+    }
+  }
+
+  const meterCandidates = [];
+  for (const grp of streetGroups.values()) {
+    const bay = grp.bestBay;
+    const cls = grp.bestCls;
+    const sim = computeMeterStayPlan(bay, startMs, endMs);
+
+    // Ranking score (lower is better): cost + walk + hops + 2h bonus + no-parking penalty + availability + turnover
+    let score = sim.totalCost * 1.0 + grp.bestDist * 0.12 + sim.hopCount * 28;
+    if (bay.lpp >= 120) score -= 15;
+    else if (bay.lpp === 60) score -= 4;
+    else score += 12;
+
+    if (sim.hitsNoParking) score += 180;
+    if (cls.tier === "free") score -= 22;
+    else if (cls.tier === "offhours") score -= 20;
+    else if (cls.tier === "prime") score -= 12;
+    else if (cls.tier === "fresh") score += 6;
+    else score += 14;
+
+    if (grp.freeCount >= 2) score -= 6;
+    if (grp.bestTurnover >= 60) score -= 6;
+
+    const kind = sim.bridgesToFree ? "bridge" : "relay";
+    meterCandidates.push({
+      id: `meter-${bay.id}`,
+      type: "meter",
+      kind, // "bridge" | "relay"
+      score,
+      priceKnown: true,
+      totalCost: sim.totalCost,
+      distMeters: grp.bestDist,
+      walkMins: Math.max(1, Math.round(grp.bestDist / 75)),
+      hopCount: sim.hopCount,
+      hitsNoParking: sim.hitsNoParking,
+      bridgesToFree: sim.bridgesToFree,
+      freeMins: sim.freeMins,
+      meteredMins: sim.meteredMins,
+      nextFreeStartMs: sim.nextFreeStartMs,
+      steps: sim.steps,
+      bay,
+      cls,
+      freeCount: grp.freeCount,
+      primeCount: grp.primeCount,
+      totalCount: grp.totalCount,
+      turnoverPct: grp.bestTurnover,
+      lat: bay.lat,
+      lng: bay.lng,
+    });
+  }
+
+  meterCandidates.sort((a, b) => a.score - b.score || a.distMeters - b.distMeters);
+
+  // 2. Evaluate nearby carparks within maxWalkMeters
+  const carparkCandidates = [];
+  for (let i = 0; i < carparks.length; i++) {
+    const cp = carparks[i];
+    if (!cp || cp.openingStatus === "CLOSED") continue;
+    if (cp.vacancy === 0) continue; // Full
+    const distMeters = Math.round(haversineMeters(targetLat, targetLng, cp.lat, cp.lng));
+    if (distMeters > maxWalkMeters) continue;
+
+    const est = estimateCarparkStayCost(cp, startMs, endMs, stayMode);
+    // Priced carparks compete on cost + walk - 10 (no-hop convenience); unpriced always sort after priced
+    const score = est.known
+      ? est.totalCost * 1.0 + distMeters * 0.12 - 10 - (cp.vacancy > 10 ? 4 : 0)
+      : 5000 + distMeters * 0.12 - (cp.vacancy > 0 ? 5 : 0);
+
+    carparkCandidates.push({
+      id: `cp-${cp.id}`,
+      type: "carpark",
+      kind: "carpark",
+      score,
+      priceKnown: est.known,
+      totalCost: est.totalCost,
+      hourlyRate: est.hourlyRate,
+      usedNightPark: est.usedNightPark,
+      distMeters,
+      walkMins: Math.max(1, Math.round(distMeters / 75)),
+      hopCount: 0,
+      hitsNoParking: false,
+      bridgesToFree: false,
+      steps: [
+        { atMs: startMs, endMs, action: "carpark_in", mins: Math.round((endMs - startMs) / 60000), cost: est.totalCost || 0 },
+        { atMs: endMs, endMs, action: "leave", mins: 0, cost: 0 },
+      ],
+      carpark: cp,
+      lat: cp.lat,
+      lng: cp.lng,
+    });
+  }
+
+  carparkCandidates.sort((a, b) => a.score - b.score || a.distMeters - b.distMeters);
+
+  // 3. Pick diverse Top-3 (try to include best free-bridge, best meter relay, and best carpark comparison)
+  const picked = [];
+  const usedKeys = new Set();
+  const tryPick = (cand) => {
+    if (!cand || picked.length >= 3) return false;
+    const dedup = cand.type === "meter" ? `M:${cand.bay.street}` : `C:${cand.carpark.id}`;
+    if (usedKeys.has(dedup)) return false;
+    usedKeys.add(dedup);
+    picked.push(cand);
+    return true;
+  };
+
+  const bestBridge = meterCandidates.find((c) => c.kind === "bridge");
+  const bestRelay = meterCandidates.find((c) => c.kind === "relay" && (!bestBridge || c.bay.street !== bestBridge.bay.street));
+  const bestCarpark = carparkCandidates[0] || null;
+
+  tryPick(bestBridge);
+  tryPick(bestRelay);
+  tryPick(bestCarpark);
+
+  // Fill remaining slots up to 3 from combined pool
+  const pool = meterCandidates.concat(carparkCandidates).sort((a, b) => a.score - b.score);
+  for (let i = 0; i < pool.length && picked.length < 3; i++) {
+    tryPick(pool[i]);
+  }
+
+  // Final rank order: priced plans first by score, unpriced carparks after priced plans
+  picked.sort((a, b) => {
+    if (a.priceKnown !== b.priceKnown) return a.priceKnown ? -1 : 1;
+    return a.score - b.score || a.distMeters - b.distMeters;
+  });
+
+  return {
+    plans: picked,
+    meta: {
+      candidateBays,
+      candidateCarparks: carparkCandidates.length,
+      startMs,
+      endMs,
+      durationMins: Math.round((endMs - startMs) / 60000),
+    },
+  };
+}
+
+/**
+ * 15-minute Bay-Hop Relay finder (triggered when top-ups left = 0 and <= 15m remaining).
+ * Finds real free / due-soon meters within 200m (excluding suspect sensors) + nearby carpark fallbacks.
+ */
+export function findBayHopCandidates(originLat, originLng, excludeBayId, nowMs, opts = {}) {
+  const {
+    index,
+    carparks = [],
+    bayStats = null,
+    vehicleType = "A",
+    waitWindow = 20,
+    topupGrace = TOPUP_GRACE_MIN,
+    maxBayDist = 200,
+    maxCarparkDist = 400,
+    lang = "zh",
+  } = opts;
+
+  if (!Number.isFinite(originLat) || !Number.isFinite(originLng)) {
+    return { bays: [], carparks: [] };
+  }
+
+  const bays = index
+    ? findNearbyAlternatives(index, originLat, originLng, nowMs, {
+        excludeBayId,
+        vehicleType,
+        maxRadiusMeters: maxBayDist,
+        limit: 4,
+        waitWindow,
+        topupGrace,
+        bayStats,
+        lang,
+      })
+    : [];
+
+  const cpMatches = [];
+  for (let i = 0; i < carparks.length; i++) {
+    const cp = carparks[i];
+    if (!cp || cp.openingStatus === "CLOSED" || cp.vacancy === 0) continue;
+    const distMeters = Math.round(haversineMeters(originLat, originLng, cp.lat, cp.lng));
+    if (distMeters > maxCarparkDist) continue;
+    cpMatches.push({
+      carpark: cp,
+      distMeters,
+      walkMins: Math.max(1, Math.round(distMeters / 75)),
+      hasPrice: Number.isFinite(cp.hourlyRate) && cp.hourlyRate > 0,
+    });
+  }
+  cpMatches.sort((a, b) => {
+    if (a.hasPrice !== b.hasPrice) return a.hasPrice ? -1 : 1;
+    return a.distMeters - b.distMeters;
+  });
+
+  return {
+    bays,
+    carparks: cpMatches.slice(0, 2),
+  };
+}
+
+export const REAL_HK_DEMO_CARPARKS = [
+  {
+    id: "demo-cwb-ts",
+    nameTc: "時代廣場停車場",
+    nameEn: "Times Square Car Park",
+    addressTc: "銅鑼灣勿地臣街1號",
+    addressEn: "1 Matheson Street, Causeway Bay",
+    districtTc: "灣仔區",
+    districtEn: "Wan Chai",
+    lat: 22.27826,
+    lng: 114.18219,
+    openingStatus: "OPEN",
+    vacancy: 28,
+    lastUpdate: "",
+    hourlyRate: 34,
+    nightParkRate: 120,
+    nightParkWindow: "22:00–08:00",
+  },
+  {
+    id: "demo-cwb-lg1",
+    nameTc: "利園一期停車場",
+    nameEn: "Lee Garden One Car Park",
+    addressTc: "銅鑼灣希慎道33號",
+    addressEn: "33 Hysan Avenue, Causeway Bay",
+    districtTc: "灣仔區",
+    districtEn: "Wan Chai",
+    lat: 22.27801,
+    lng: 114.18478,
+    openingStatus: "OPEN",
+    vacancy: 14,
+    lastUpdate: "",
+    hourlyRate: 36,
+    nightParkRate: null,
+    nightParkWindow: "",
+  },
+  {
+    id: "demo-hv-sports",
+    nameTc: "跑馬地馬場公眾停車場",
+    nameEn: "Happy Valley Racecourse Public Car Park",
+    addressTc: "跑馬地黃泥涌道",
+    addressEn: "Wong Nai Chung Road, Happy Valley",
+    districtTc: "灣仔區",
+    districtEn: "Wan Chai",
+    lat: 22.27362,
+    lng: 114.18355,
+    openingStatus: "OPEN",
+    vacancy: 42,
+    lastUpdate: "",
+    hourlyRate: null,
+    nightParkRate: null,
+    nightParkWindow: "",
+  },
+  {
+    id: "demo-wc-morrison",
+    nameTc: "摩理臣山道停車場",
+    nameEn: "Morrison Hill Road Car Park",
+    addressTc: "灣仔摩理臣山道",
+    addressEn: "Morrison Hill Road, Wan Chai",
+    districtTc: "灣仔區",
+    districtEn: "Wan Chai",
+    lat: 22.27688,
+    lng: 114.17942,
+    openingStatus: "OPEN",
+    vacancy: 19,
+    lastUpdate: "",
+    hourlyRate: 28,
+    nightParkRate: 95,
+    nightParkWindow: "21:00–08:00",
+  },
+  {
+    id: "demo-pfl-cp",
+    nameTc: "薄扶林道公眾停車場",
+    nameEn: "Pok Fu Lam Road Public Car Park",
+    addressTc: "薄扶林沙宣道附近",
+    addressEn: "Near Sassoon Road, Pok Fu Lam",
+    districtTc: "南區",
+    districtEn: "Southern",
+    lat: 22.26865,
+    lng: 114.13085,
+    openingStatus: "OPEN",
+    vacancy: 11,
+    lastUpdate: "",
+    hourlyRate: 22,
+    nightParkRate: 80,
+    nightParkWindow: "22:00–08:00",
+  },
+];
 
 /* ============================================================================
    7. MULTI-ZOOM AGGREGATION (STREET LEVEL Z15-16 & DISTRICT LEVEL Z12-14)

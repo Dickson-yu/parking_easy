@@ -21,7 +21,7 @@
     crossorigin=""
   ></script>
 
-  <link rel="stylesheet" href="./styles.css?v=20270102sc" />
+  <link rel="stylesheet" href="./styles.css?v=20270102ss" />
 </head>
 <body>
   <div id="app">
@@ -63,10 +63,13 @@
         </div>
       </div>
 
-      <!-- 2-Tab Switcher: Map vs Simple Meter Timer -->
+      <!-- 3-Tab Switcher: Map / Smart Stay Planner / Simple Meter Timer -->
       <nav class="tab-bar" role="tablist" aria-label="主要頁面">
         <button id="tabMapBtn" class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="map">
           <span data-i18n="tabMap">地圖</span>
+        </button>
+        <button id="tabPlannerBtn" class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="planner">
+          <span data-i18n="tabPlanner">長泊規劃</span>
         </button>
         <button id="tabTimerBtn" class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="timer">
           <span data-i18n="tabTimer">咪錶計時</span>
@@ -104,9 +107,86 @@
       </div>
     </header>
 
+    <!-- Smart Stay Planner Tab (長泊規劃) -->
+    <main id="plannerView" class="planner-view" role="tabpanel" aria-labelledby="tabPlannerBtn" hidden>
+      <div class="planner-container">
+        <section class="planner-form-card">
+          <div class="planner-field">
+            <label class="planner-label" for="plannerDestInput" data-i18n="plannerDestLbl">目的地</label>
+            <form id="plannerDestForm" class="planner-dest-row" autocomplete="off">
+              <input id="plannerDestInput" class="planner-input" type="text" placeholder="搜尋街道或錶位（留空用地圖中心）" aria-label="目的地街道或錶位" />
+              <button id="plannerDestSearchBtn" class="planner-mini-btn" type="submit" data-i18n="searchGo">搜尋</button>
+              <button id="plannerUseCenterBtn" class="planner-mini-btn ghost" type="button" data-i18n="plannerUseCenter" title="使用目前地圖中心">地圖中心</button>
+              <button id="plannerUseGpsBtn" class="planner-mini-btn ghost" type="button" data-i18n="plannerUseGps" title="使用 GPS 定位">GPS</button>
+            </form>
+            <div id="plannerDestMeta" class="planner-dest-meta">目前目標：地圖中心</div>
+          </div>
+
+          <div class="planner-field">
+            <div class="planner-field-head">
+              <span class="planner-label" data-i18n="plannerStayLbl">預計停留時間</span>
+              <span id="plannerWindowBadge" class="planner-window-badge">—</span>
+            </div>
+            <div id="plannerStayRow" class="planner-seg-group" role="group" aria-label="預計停留時間">
+              <button class="planner-seg-btn" data-stay-mode="hours" data-stay-hrs="2" type="button">2小時</button>
+              <button class="planner-seg-btn active" data-stay-mode="hours" data-stay-hrs="4" type="button">4小時</button>
+              <button class="planner-seg-btn" data-stay-mode="hours" data-stay-hrs="6" type="button">6小時</button>
+              <button class="planner-seg-btn" data-stay-mode="hours" data-stay-hrs="8" type="button">8小時</button>
+              <button class="planner-seg-btn overnight" data-stay-mode="overnight" type="button" data-i18n="plannerOvernight">過夜</button>
+            </div>
+            <div id="plannerHoursRow" class="planner-sub-row">
+              <label for="plannerHoursSelect" class="planner-sub-lbl" data-i18n="plannerCustomHrsLbl">自訂時數 (1–12小時)</label>
+              <select id="plannerHoursSelect" class="planner-select">
+                <option value="1">1 小時</option>
+                <option value="2">2 小時</option>
+                <option value="3">3 小時</option>
+                <option value="4" selected>4 小時</option>
+                <option value="5">5 小時</option>
+                <option value="6">6 小時</option>
+                <option value="7">7 小時</option>
+                <option value="8">8 小時</option>
+                <option value="9">9 小時</option>
+                <option value="10">10 小時</option>
+                <option value="11">11 小時</option>
+                <option value="12">12 小時</option>
+              </select>
+            </div>
+            <div id="plannerOvernightRow" class="planner-sub-row" hidden>
+              <label for="plannerOvernightTime" class="planner-sub-lbl" data-i18n="plannerPickupLbl">明早攞車時間 (HKT)</label>
+              <input id="plannerOvernightTime" class="planner-time-input mono" type="time" value="08:00" />
+            </div>
+          </div>
+
+          <div class="planner-field">
+            <span class="planner-label" data-i18n="plannerWalkLbl">最遠步行距離</span>
+            <div id="plannerWalkRow" class="planner-seg-group" role="group" aria-label="最遠步行距離">
+              <button class="planner-seg-btn" data-walk-m="200" type="button">200m</button>
+              <button class="planner-seg-btn active" data-walk-m="400" type="button">400m</button>
+              <button class="planner-seg-btn" data-walk-m="800" type="button">800m</button>
+            </div>
+          </div>
+        </section>
+
+        <div id="plannerMetaBar" class="planner-meta-bar">正在分析附近咪錶及停車場…</div>
+        <div id="plannerCardsList" class="planner-cards-list"></div>
+      </div>
+    </main>
+
     <!-- Simple Parking Meter Timer Tab -->
     <main id="timerView" class="timer-view" role="tabpanel" aria-labelledby="tabTimerBtn" hidden>
       <div class="timer-container">
+        <!-- Active Smart Stay Plan Banner (shown when launched from Planner) -->
+        <section id="timerPlanBanner" class="timer-plan-banner" hidden>
+          <div class="timer-plan-head">
+            <span id="timerPlanTitle" class="timer-plan-title">長泊方案進行中</span>
+            <div class="timer-plan-actions">
+              <button id="timerPlanMapBtn" class="planner-mini-btn ghost" type="button" data-i18n="timerPlanMap">地圖睇位</button>
+              <button id="timerBayHopNowBtn" class="planner-mini-btn" type="button" data-i18n="timerFindHop">附近換位</button>
+            </div>
+          </div>
+          <div id="timerPlanNext" class="timer-plan-next"></div>
+        </section>
+
         <!-- Authentic Simple HK Meter LCD Card -->
         <section id="timerLcdCard" class="timer-lcd-card status-idle">
           <div class="timer-lcd-top">
@@ -406,9 +486,37 @@
       <div id="shortcutModalList" class="shortcut-modal-list"></div>
     </div>
 
+    <!-- Map Walking Route Banner (Smart Stay) -->
+    <div id="routeBanner" class="route-banner" hidden>
+      <div class="route-banner-info">
+        <div id="routeBannerTitle" class="route-banner-title">步行路線</div>
+        <div id="routeBannerSub" class="route-banner-sub">—</div>
+      </div>
+      <div class="route-banner-actions">
+        <a id="routeBannerNav" class="planner-mini-btn" href="https://www.google.com/maps" target="_blank" rel="noopener noreferrer" data-i18n="navShort">導航</a>
+        <button id="routeBannerCloseBtn" class="icon-btn" type="button" aria-label="清除路線">✕</button>
+      </div>
+    </div>
+
+    <!-- 15-Minute Bay-Hop Relay Modal (Auto-pops when top-ups left = 0 & <= 15m remaining) -->
+    <div id="bayHopModal" class="modal bayhop-modal" role="dialog" aria-modal="true" aria-labelledby="bayHopHeading">
+      <div class="settings-header">
+        <h3 id="bayHopHeading" data-i18n="bayHopTitle">尚餘 ≤ 15 分鐘 · 附近換位建議</h3>
+        <button id="closeBayHopModalBtn" class="icon-btn" type="button" aria-label="關閉">✕</button>
+      </div>
+      <div id="bayHopSub" class="shortcut-modal-hint" data-i18n="bayHopSub">
+        遙距加時已用完，以下為 200 米內真實空位或快到期咪錶（已排除疑似壞感應器）：
+      </div>
+      <div id="bayHopBayList" class="bayhop-list"></div>
+      <div id="bayHopCarparkWrap" class="bayhop-cp-wrap" hidden>
+        <div class="bayhop-section-title" data-i18n="bayHopCpTitle">後備：附近有位時租停車場</div>
+        <div id="bayHopCarparkList" class="bayhop-list"></div>
+      </div>
+    </div>
+
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </div>
 
-  <script type="module" src="./js/app.js?v=20270102sc"></script>
+  <script type="module" src="./js/app.js?v=20270102ss"></script>
 </body>
 </html>

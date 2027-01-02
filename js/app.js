@@ -3,28 +3,33 @@ import {
   DEFAULT_METER_TIMER,
   MAX_SHORTCUTS,
   OPERATING_SCHEDULES,
+  REAL_HK_DEMO_CARPARKS,
   SpatialBayIndex,
   PixelCollisionHash,
   addMeterPayment,
   aggregateGroups,
   buildDemoBays,
   classifyBay,
+  computeStayEndMs,
   evaluateShortcutAlerts,
+  findBayHopCandidates,
   findNearbyAlternatives,
   formatDuration,
   formatHktFull,
   formatRate,
   formatTitleCase,
+  generateSmartStayPlans,
   getHktParts,
   getMeterTimerSnapshot,
   mergeSpaceAndOccupancy,
+  normalizeCarparksPayload,
   pad2,
   parseOccupancyCsv,
   parseSpacesCsv,
   sanitizeMeterTimer,
   sanitizeShortcuts,
   summarizeBayStats,
-} from "./engine.js?v=20270102sc";
+} from "./engine.js?v=20270102ss";
 
 /* ============================================================================
    1. CONSTANTS, HELPERS & INDEXEDDB PERSISTENT CACHE
@@ -33,11 +38,18 @@ const DIRECT_SPACE_URL =
   "https://resource.data.one.gov.hk/td/psiparkingspaces/spaceinfo/parkingspaces.csv";
 const DIRECT_OCC_URL =
   "https://resource.data.one.gov.hk/td/psiparkingspaces/occupancystatus/occupancystatus.csv";
+const DIRECT_CP_INFO_ZH =
+  "https://api.data.gov.hk/v1/carpark-info-vacancy?data=info&vehicleTypes=privateCar&lang=zh_TW";
+const DIRECT_CP_INFO_EN =
+  "https://api.data.gov.hk/v1/carpark-info-vacancy?data=info&vehicleTypes=privateCar&lang=en_US";
+const DIRECT_CP_VACANCY =
+  "https://api.data.gov.hk/v1/carpark-info-vacancy?data=vacancy&vehicleTypes=privateCar";
 
 const SPACE_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const OCC_CACHE_TTL_MS = 50 * 1000; // 50s (< 60s poll interval to eliminate TTL drift!)
+const CARPARK_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 const BAY_STATS_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-const BAY_STATS_URL = "./data/bay-stats.json?v=20270102sc";
+const BAY_STATS_URL = "./data/bay-stats.json?v=20270102ss";
 const PROXY_TIMEOUT_MS = 10000;
 const DIRECT_TIMEOUT_MS = 15000;
 const STREET_ZOOM_THRESHOLD = 17;
@@ -163,7 +175,23 @@ const UI_STRINGS = Object.freeze({
     brandTitle: "泊車易",
     phBadge: "公眾假期",
     tabMap: "地圖",
+    tabPlanner: "長泊規劃",
     tabTimer: "咪錶計時",
+    plannerDestLbl: "目的地",
+    plannerDestPlaceholder: "搜尋街道或錶位（留空用地圖中心）",
+    plannerUseCenter: "地圖中心",
+    plannerUseGps: "GPS",
+    plannerStayLbl: "預計停留時間",
+    plannerOvernight: "過夜",
+    plannerCustomHrsLbl: "自訂時數 (1–12小時)",
+    plannerPickupLbl: "明早攞車時間 (HKT)",
+    plannerWalkLbl: "最遠步行距離",
+    timerPlanMap: "地圖睇位",
+    timerFindHop: "附近換位",
+    navShort: "導航",
+    bayHopTitle: "尚餘 ≤ 15 分鐘 · 附近換位建議",
+    bayHopSub: "遙距加時已用完，以下為 200 米內真實空位或快到期咪錶（已排除疑似壞感應器）：",
+    bayHopCpTitle: "後備：附近有位時租停車場",
     searchPlaceholder: "錶位 / 街道",
     searchGo: "搜尋",
     addShortcut: "＋ 監察",
@@ -243,7 +271,23 @@ const UI_STRINGS = Object.freeze({
     brandTitle: "Parking Easy",
     phBadge: "HK PH",
     tabMap: "Map",
+    tabPlanner: "Smart Stay",
     tabTimer: "Meter Timer",
+    plannerDestLbl: "Destination",
+    plannerDestPlaceholder: "Search street or bay (empty = map center)",
+    plannerUseCenter: "Map Center",
+    plannerUseGps: "GPS",
+    plannerStayLbl: "Expected Stay",
+    plannerOvernight: "Overnight",
+    plannerCustomHrsLbl: "Custom Hours (1–12h)",
+    plannerPickupLbl: "Next-Morning Pickup (HKT)",
+    plannerWalkLbl: "Max Walking Distance",
+    timerPlanMap: "Show Bay",
+    timerFindHop: "Bay Hop",
+    navShort: "Go",
+    bayHopTitle: "≤ 15m Left · Nearby Bay-Hop Relay",
+    bayHopSub: "Remote top-ups used up. Real free / due-soon meters within 200m (suspect sensors excluded):",
+    bayHopCpTitle: "Fallback: Nearby Hourly Car Parks",
     searchPlaceholder: "Bay / Street",
     searchGo: "Go",
     addShortcut: "+ Watch",
@@ -462,6 +506,21 @@ const state = {
   lastTimerBadgeSig: "",
   timerWarned10: false,
   timerWarned0: false,
+  timerBayHopAlerted: false,
+  carparks: REAL_HK_DEMO_CARPARKS,
+  carparksSource: "demo",
+  carparksLoadedAt: 0,
+  planner: {
+    destLabel: "",
+    destLat: null,
+    destLng: null,
+    stayMode: "hours",
+    durationHours: 4,
+    overnightTime: "08:00",
+    maxWalkMeters: 400,
+    lastPlans: [],
+  },
+  activeRoute: null,
   waitWindow: 20,
   vehicleType: "A",
   lppFilter: "ALL",
@@ -1269,10 +1328,12 @@ const backdrop = document.getElementById("backdrop");
 const detailSheet = document.getElementById("detailSheet");
 const settingsModal = document.getElementById("settingsModal");
 const shortcutModal = document.getElementById("shortcutModal");
+const bayHopModal = document.getElementById("bayHopModal");
 
 function openDetailSheet(bay, cls) {
   if (settingsModal) settingsModal.classList.remove("open");
   if (shortcutModal) shortcutModal.classList.remove("open");
+  if (bayHopModal) bayHopModal.classList.remove("open");
   state.selectedBayId = bay.id;
   populateDetailSheet(bay, cls);
   backdrop.classList.add("open");
@@ -1327,6 +1388,8 @@ function applyLanguage(lang) {
   if (scBayInp) scBayInp.placeholder = dict.shortcutBayPlaceholder;
   const scLblInp = document.getElementById("shortcutLabelInput");
   if (scLblInp) scLblInp.placeholder = dict.shortcutLabelPlaceholder;
+  const plannerInp = document.getElementById("plannerDestInput");
+  if (plannerInp) plannerInp.placeholder = dict.plannerDestPlaceholder;
 
   const langBtn = document.getElementById("langToggleBtn");
   if (langBtn) {
@@ -1345,6 +1408,12 @@ function applyLanguage(lang) {
   renderShortcutChips();
   if (shortcutModal && shortcutModal.classList.contains("open")) {
     renderShortcutModalList();
+  }
+  if (state.activeTab === "planner") {
+    renderSmartStayPlanner();
+  }
+  if (state.activeRoute) {
+    updateRouteBannerText();
   }
   renderMeterTimer();
   scheduleRender();
@@ -1633,6 +1702,7 @@ function closeOverlays() {
   detailSheet.setAttribute("aria-hidden", "true");
   if (settingsModal) settingsModal.classList.remove("open");
   if (shortcutModal) shortcutModal.classList.remove("open");
+  if (bayHopModal) bayHopModal.classList.remove("open");
   if (hadSelection) scheduleRender();
 }
 
@@ -2002,31 +2072,46 @@ function checkShortcutAlerts(nowMs) {
    6C. SIMPLE PARKING METER TIMER TAB (PAID COUNT + REMAINING TIME & TOP-UPS)
    ============================================================================ */
 function setActiveTab(tab) {
-  const next = tab === "timer" ? "timer" : "map";
+  const next = tab === "timer" ? "timer" : tab === "planner" ? "planner" : "map";
   state.activeTab = next;
   const isMap = next === "map";
+  const isPlanner = next === "planner";
+  const isTimer = next === "timer";
 
   const mapBtn = document.getElementById("tabMapBtn");
+  const plannerBtn = document.getElementById("tabPlannerBtn");
   const timerBtn = document.getElementById("tabTimerBtn");
   if (mapBtn) {
     mapBtn.classList.toggle("active", isMap);
     mapBtn.setAttribute("aria-selected", isMap ? "true" : "false");
   }
+  if (plannerBtn) {
+    plannerBtn.classList.toggle("active", isPlanner);
+    plannerBtn.setAttribute("aria-selected", isPlanner ? "true" : "false");
+  }
   if (timerBtn) {
-    timerBtn.classList.toggle("active", !isMap);
-    timerBtn.setAttribute("aria-selected", !isMap ? "true" : "false");
+    timerBtn.classList.toggle("active", isTimer);
+    timerBtn.setAttribute("aria-selected", isTimer ? "true" : "false");
   }
 
   const filterStrip = document.getElementById("filterStrip");
   const mapFab = document.getElementById("mapFabStack");
   const bottomDock = document.getElementById("bottomDock");
+  const plannerView = document.getElementById("plannerView");
   const timerView = document.getElementById("timerView");
+  const routeBanner = document.getElementById("routeBanner");
   if (filterStrip) filterStrip.hidden = !isMap;
   if (mapFab) mapFab.hidden = !isMap;
   if (bottomDock) bottomDock.hidden = !isMap;
-  if (timerView) timerView.hidden = isMap;
+  if (plannerView) plannerView.hidden = !isPlanner;
+  if (timerView) timerView.hidden = !isTimer;
+  if (routeBanner) routeBanner.hidden = !isMap || !state.activeRoute;
 
-  if (!isMap) {
+  if (isPlanner) {
+    closeOverlays();
+    loadCarparks(false);
+    renderSmartStayPlanner();
+  } else if (isTimer) {
     closeOverlays();
     renderMeterTimer();
   } else {
@@ -2077,6 +2162,18 @@ function renderMeterTimer(nowMs = Date.now()) {
 
   updateTimerTabBadge(snap, isZh);
 
+  // Auto-pop 15-min Bay-Hop Relay when remote top-ups are exhausted and <= 15m left
+  if (
+    t.active &&
+    snap.topupsLeft === 0 &&
+    snap.remainingMs > 0 &&
+    snap.remainingMins <= 15 &&
+    !state.timerBayHopAlerted
+  ) {
+    state.timerBayHopAlerted = true;
+    openBayHopModal(nowMs);
+  }
+
   // Alert toast once at <= 10m remaining and once on expiry
   if (snap.status === "warning" && !state.timerWarned10) {
     state.timerWarned10 = true;
@@ -2093,6 +2190,46 @@ function renderMeterTimer(nowMs = Date.now()) {
   // Only touch full Timer view DOM when Timer tab is visible (keeps Map tab 100% zero-overhead)
   const timerView = document.getElementById("timerView");
   if (!timerView || timerView.hidden) return;
+
+  // Render active Smart Stay plan banner if present or timer is active
+  const planBanner = document.getElementById("timerPlanBanner");
+  const planTitle = document.getElementById("timerPlanTitle");
+  const planNext = document.getElementById("timerPlanNext");
+  if (planBanner) {
+    const hasSteps = Array.isArray(t.planSteps) && t.planSteps.length > 0;
+    if (hasSteps || (t.active && t.bayId)) {
+      planBanner.hidden = false;
+      if (planTitle) {
+        planTitle.textContent = hasSteps
+          ? isZh
+            ? "長泊方案時間表"
+            : "Smart Stay Schedule"
+          : isZh
+          ? `錶位 ${t.bayId} 換位助手`
+          : `Bay ${t.bayId} Relay Helper`;
+      }
+      if (planNext) {
+        if (hasSteps) {
+          const upcoming = t.planSteps.filter((s) => s.atMs >= nowMs - 60000).slice(0, 3);
+          const list = upcoming.length > 0 ? upcoming : t.planSteps.slice(-2);
+          planNext.textContent = list
+            .map((s) => `${formatHktHHMM(s.atMs)} ${formatPlanStepLabel(s.action, isZh)}`)
+            .join(" → ");
+        } else {
+          planNext.textContent =
+            snap.topupsLeft === 0
+              ? isZh
+                ? "遙距加時已用完，到期前 15 分鐘將自動彈出 200 米內換位建議。"
+                : "No remote top-ups left — bay-hop relay auto-pops at ≤15m remaining."
+              : isZh
+              ? `尚可遙距加時 ${snap.topupsLeft} 次，隨時可按「附近換位」搵下一個空位。`
+              : `${snap.topupsLeft} remote top-up left — tap Bay Hop anytime to check nearby bays.`;
+        }
+      }
+    } else {
+      planBanner.hidden = true;
+    }
+  }
 
   const lcd = document.getElementById("timerLcdCard");
   if (lcd) lcd.className = `timer-lcd-card status-${snap.status}`;
@@ -2268,6 +2405,7 @@ function recordMeterPay(addMins) {
   state.meterTimer = next;
   state.timerWarned10 = false;
   state.timerWarned0 = false;
+  state.timerBayHopAlerted = false;
   savePrefs();
   syncTimerInterval();
   renderMeterTimer(nowMs);
@@ -2285,13 +2423,14 @@ function resetMeterTimer() {
   state.meterTimer = sanitizeMeterTimer({ lpp: state.meterTimer.lpp });
   state.timerWarned10 = false;
   state.timerWarned0 = false;
+  state.timerBayHopAlerted = false;
   savePrefs();
   syncTimerInterval();
   renderMeterTimer();
   showToast(state.lang === "zh" ? "已重設咪錶計時器" : "Meter timer reset");
 }
 
-function startTimerForBay(bay) {
+function startTimerForBay(bay, extraPlan = null) {
   if (!bay) return;
   const lpp = [30, 60, 120].includes(Number(bay.lpp)) ? Number(bay.lpp) : 120;
   const label = state.lang === "zh" ? bay.streetTc || formatTitleCase(bay.street) : formatTitleCase(bay.street);
@@ -2299,8 +2438,13 @@ function startTimerForBay(bay) {
     ...state.meterTimer,
     bayId: bay.id,
     bayLabel: label,
+    bayLat: bay.lat,
+    bayLng: bay.lng,
     lpp,
+    planSteps: extraPlan && Array.isArray(extraPlan.steps) ? extraPlan.steps : state.meterTimer.planSteps,
+    planEndMs: extraPlan && Number.isFinite(extraPlan.endMs) ? extraPlan.endMs : state.meterTimer.planEndMs,
   });
+  state.timerBayHopAlerted = false;
   savePrefs();
   setActiveTab("timer");
   renderMeterTimer();
@@ -2309,6 +2453,615 @@ function startTimerForBay(bay) {
       ? `已載入錶位 ${bay.id}（${formatTimerMinsLabel(lpp, "zh")}錶），按「開始入錶」即計時`
       : `Loaded Bay ${bay.id} (${formatTimerMinsLabel(lpp, "en")} limit) — tap Start Meter`
   );
+}
+
+/* ============================================================================
+   6D. SMART STAY PLANNER, CARPARKS, WALKING ROUTE & 15-MIN BAY-HOP RELAY
+   ============================================================================ */
+let routeLayerGroup = null;
+let carparksInflight = null;
+
+function formatHktHHMM(epochMs) {
+  const p = getHktParts(epochMs);
+  return `${pad2(p.hour)}:${pad2(p.minute)}`;
+}
+
+function formatPlanStepLabel(action, isZh) {
+  if (action === "pay") return isZh ? "首次入錶" : "Initial meter pay";
+  if (action === "topup") return isZh ? "遙距加時" : "Remote top-up";
+  if (action === "hop") return isZh ? "換位再入錶" : "Hop bay & pay";
+  if (action === "free") return isZh ? "免費時段（無需入錶）" : "Free period (no fee)";
+  if (action === "no_parking") return isZh ? "禁止泊車時段（須駛離）" : "No-parking period";
+  if (action === "carpark_in") return isZh ? "泊入時租停車場" : "Enter hourly car park";
+  if (action === "leave") return isZh ? "預計攞車" : "Planned pickup";
+  return action;
+}
+
+async function loadCarparks(force = false) {
+  const now = Date.now();
+  if (!force && state.carparksLoadedAt > 0 && now - state.carparksLoadedAt < CARPARK_CACHE_TTL_MS) {
+    return;
+  }
+  if (carparksInflight) return carparksInflight;
+
+  const isHttp = window.location.protocol === "http:" || window.location.protocol === "https:";
+  if (!isHttp) return;
+
+  carparksInflight = (async () => {
+    const canTryNetlifyApi =
+      window.location.protocol === "https:" &&
+      window.location.hostname !== "localhost" &&
+      window.location.hostname !== "127.0.0.1" &&
+      state.netlifyApiStatus !== "unavailable";
+
+    if (canTryNetlifyApi) {
+      try {
+        // 1. Try Netlify /api/carparks proxy first on hosted HTTPS origins
+        const r = await fetchWithTimeout("/api/carparks", {}, 6500);
+        if (r.ok) {
+          const j = await r.json();
+          if (j && j.ok && Array.isArray(j.carparks) && j.carparks.length > 0) {
+            state.carparks = j.carparks;
+            state.carparksSource = "DATA.GOV.HK";
+            state.carparksLoadedAt = Date.now();
+            if (state.activeTab === "planner") renderSmartStayPlanner();
+            return;
+          }
+        }
+      } catch {
+        /* fall through to direct DATA.GOV.HK */
+      }
+    }
+
+    try {
+      const [rZh, rEn, rVac] = await Promise.all([
+        fetchWithTimeout(DIRECT_CP_INFO_ZH, {}, 8000),
+        fetchWithTimeout(DIRECT_CP_INFO_EN, {}, 8000).catch(() => null),
+        fetchWithTimeout(DIRECT_CP_VACANCY, {}, 8000),
+      ]);
+      if (rZh.ok && rVac.ok) {
+        const [jZh, jEn, jVac] = await Promise.all([
+          rZh.json(),
+          rEn && rEn.ok ? rEn.json().catch(() => null) : Promise.resolve(null),
+          rVac.json(),
+        ]);
+        const normalized = normalizeCarparksPayload(jZh, jEn, jVac);
+        if (normalized.length > 0) {
+          state.carparks = normalized;
+          state.carparksSource = "DATA.GOV.HK";
+          state.carparksLoadedAt = Date.now();
+          if (state.activeTab === "planner") renderSmartStayPlanner();
+        }
+      }
+    } catch {
+      /* keep REAL_HK_DEMO_CARPARKS silently */
+    }
+  })();
+
+  try {
+    await carparksInflight;
+  } finally {
+    carparksInflight = null;
+  }
+}
+
+function getPlannerTarget() {
+  const p = state.planner;
+  if (Number.isFinite(p.destLat) && Number.isFinite(p.destLng)) {
+    return {
+      lat: p.destLat,
+      lng: p.destLng,
+      label: p.destLabel || (state.lang === "zh" ? "自訂目的地" : "Selected destination"),
+    };
+  }
+  const c = map.getCenter();
+  return {
+    lat: c.lat,
+    lng: c.lng,
+    label: state.lang === "zh" ? "目前地圖中心" : "Current map center",
+  };
+}
+
+function clearWalkingRouteOnMap() {
+  if (routeLayerGroup) {
+    map.removeLayer(routeLayerGroup);
+    routeLayerGroup = null;
+  }
+  state.activeRoute = null;
+  const banner = document.getElementById("routeBanner");
+  if (banner) banner.hidden = true;
+}
+
+function updateRouteBannerText() {
+  const r = state.activeRoute;
+  const banner = document.getElementById("routeBanner");
+  if (!r || !banner) return;
+  const isZh = state.lang === "zh";
+  const titleEl = document.getElementById("routeBannerTitle");
+  const subEl = document.getElementById("routeBannerSub");
+  const navEl = document.getElementById("routeBannerNav");
+  const targetTitle = isZh ? r.titleTc || r.titleEn : r.titleEn || r.titleTc;
+  if (titleEl) {
+    titleEl.textContent = isZh ? `步行路線：${targetTitle}` : `Walk Route: ${targetTitle}`;
+  }
+  if (subEl) {
+    subEl.textContent = isZh
+      ? `距離目的地 ${r.distMeters}米 · 步行約 ${r.walkMins} 分鐘`
+      : `${r.distMeters}m from destination · ~${r.walkMins} min walk`;
+  }
+  if (navEl) {
+    navEl.href = `https://www.google.com/maps/dir/?api=1&destination=${r.toLat},${r.toLng}&travelmode=driving`;
+  }
+}
+
+function showWalkingRouteOnMap(plan) {
+  if (!plan) return;
+  const target = getPlannerTarget();
+  const isZh = state.lang === "zh";
+
+  if (routeLayerGroup) {
+    map.removeLayer(routeLayerGroup);
+    routeLayerGroup = null;
+  }
+
+  const line = L.polyline(
+    [
+      [target.lat, target.lng],
+      [plan.lat, plan.lng],
+    ],
+    {
+      color: "#2563EB",
+      weight: 4,
+      opacity: 0.9,
+      dashArray: "7 7",
+    }
+  );
+  const destMarker = L.circleMarker([target.lat, target.lng], {
+    radius: 7,
+    color: "#FFFFFF",
+    weight: 2.5,
+    fillColor: "#9E4756",
+    fillOpacity: 1,
+  });
+  const spotMarker = L.circleMarker([plan.lat, plan.lng], {
+    radius: 8,
+    color: "#FFFFFF",
+    weight: 2.5,
+    fillColor: "#2563EB",
+    fillOpacity: 1,
+  });
+
+  routeLayerGroup = L.layerGroup([line, destMarker, spotMarker]).addTo(map);
+
+  const titleTc =
+    plan.type === "carpark"
+      ? plan.carpark.nameTc || plan.carpark.nameEn
+      : `${plan.bay.streetTc || formatTitleCase(plan.bay.street)} · ${plan.bay.id}`;
+  const titleEn =
+    plan.type === "carpark"
+      ? plan.carpark.nameEn || plan.carpark.nameTc
+      : `${formatTitleCase(plan.bay.street)} · ${plan.bay.id}`;
+
+  state.activeRoute = {
+    fromLat: target.lat,
+    fromLng: target.lng,
+    toLat: plan.lat,
+    toLng: plan.lng,
+    distMeters: plan.distMeters,
+    walkMins: plan.walkMins,
+    titleTc,
+    titleEn,
+  };
+
+  setActiveTab("map");
+  updateRouteBannerText();
+  const banner = document.getElementById("routeBanner");
+  if (banner) banner.hidden = false;
+
+  if (plan.type === "meter" && plan.bay) {
+    ensureBayVisibleInFilters(plan.bay);
+  }
+  const bounds = L.latLngBounds([
+    [target.lat, target.lng],
+    [plan.lat, plan.lng],
+  ]);
+  map.fitBounds(bounds.pad(0.35), { maxZoom: 18, animate: true });
+  showToast(
+    isZh
+      ? `已顯示步行路線（${plan.distMeters}米 · 約 ${plan.walkMins} 分鐘）`
+      : `Showing walking route (${plan.distMeters}m · ~${plan.walkMins} min)`
+  );
+}
+
+function applySmartStayPlan(plan) {
+  if (!plan || plan.type !== "meter" || !plan.bay) return;
+  const bay = plan.bay;
+  const nowMs = Date.now();
+  const isZh = state.lang === "zh";
+  const lpp = [30, 60, 120].includes(Number(bay.lpp)) ? Number(bay.lpp) : 120;
+  const label = isZh ? bay.streetTc || formatTitleCase(bay.street) : formatTitleCase(bay.street);
+  const firstPaidStep = plan.steps.find((s) => s.action === "pay");
+
+  let nextTimer = sanitizeMeterTimer({
+    active: false,
+    bayId: bay.id,
+    bayLabel: label,
+    bayLat: bay.lat,
+    bayLng: bay.lng,
+    lpp,
+    maxTopups: 1,
+    planSteps: plan.steps,
+    planEndMs: plan.steps.length > 0 ? plan.steps[plan.steps.length - 1].endMs : 0,
+  });
+
+  if (firstPaidStep && firstPaidStep.mins > 0) {
+    nextTimer = addMeterPayment(nextTimer, firstPaidStep.mins, nowMs);
+  }
+
+  state.meterTimer = nextTimer;
+  state.timerWarned10 = false;
+  state.timerWarned0 = false;
+  state.timerBayHopAlerted = false;
+  savePrefs();
+  syncTimerInterval();
+  setActiveTab("timer");
+  renderMeterTimer(nowMs);
+
+  showToast(
+    firstPaidStep
+      ? isZh
+        ? `已啟動長泊方案：錶位 ${bay.id}（已自動計時 +${formatTimerMinsLabel(firstPaidStep.mins, "zh")}）`
+        : `Smart Stay started: Bay ${bay.id} (timer +${formatTimerMinsLabel(firstPaidStep.mins, "en")})`
+      : isZh
+      ? `已載入免費時段方案：錶位 ${bay.id}（現時免費）`
+      : `Loaded free-period plan: Bay ${bay.id} (currently free)`
+  );
+}
+
+function renderSmartStayPlanner(nowMs = Date.now()) {
+  const plannerView = document.getElementById("plannerView");
+  if (!plannerView || plannerView.hidden) return;
+
+  const isZh = state.lang === "zh";
+  const p = state.planner;
+  const target = getPlannerTarget();
+  const endMs = computeStayEndMs(nowMs, p.stayMode, p.durationHours, p.overnightTime);
+
+  const destMeta = document.getElementById("plannerDestMeta");
+  if (destMeta) {
+    destMeta.textContent = isZh
+      ? `目前目標：${target.label}`
+      : `Target: ${target.label}`;
+  }
+
+  const winBadge = document.getElementById("plannerWindowBadge");
+  if (winBadge) {
+    const startStr = formatHktHHMM(nowMs);
+    const endStr = formatHktHHMM(endMs);
+    const nextDay = getHktParts(endMs).dayKey !== getHktParts(nowMs).dayKey;
+    winBadge.textContent = `${startStr} → ${nextDay ? (isZh ? "明 " : "+1d ") : ""}${endStr}`;
+  }
+
+  // Sync segmented buttons & sub-rows
+  document.querySelectorAll("#plannerStayRow .planner-seg-btn").forEach((btn) => {
+    const m = btn.dataset.stayMode;
+    const h = Number(btn.dataset.stayHrs);
+    const isAct = m === "overnight" ? p.stayMode === "overnight" : p.stayMode === "hours" && p.durationHours === h;
+    btn.classList.toggle("active", isAct);
+    if (m === "hours" && Number.isFinite(h)) {
+      btn.textContent = isZh ? `${h}小時` : `${h}h`;
+    }
+  });
+
+  const hoursRow = document.getElementById("plannerHoursRow");
+  const overnightRow = document.getElementById("plannerOvernightRow");
+  if (hoursRow) hoursRow.hidden = p.stayMode === "overnight";
+  if (overnightRow) overnightRow.hidden = p.stayMode !== "overnight";
+
+  const hrsSel = document.getElementById("plannerHoursSelect");
+  if (hrsSel) {
+    hrsSel.value = String(p.durationHours);
+    for (let i = 0; i < hrsSel.options.length; i++) {
+      const v = hrsSel.options[i].value;
+      hrsSel.options[i].textContent = isZh ? `${v} 小時` : `${v} hr${v === "1" ? "" : "s"}`;
+    }
+  }
+  const ovInp = document.getElementById("plannerOvernightTime");
+  if (ovInp && ovInp.value !== p.overnightTime) ovInp.value = p.overnightTime;
+
+  document.querySelectorAll("#plannerWalkRow .planner-seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", Number(btn.dataset.walkM) === p.maxWalkMeters);
+  });
+
+  const result = generateSmartStayPlans({
+    targetLat: target.lat,
+    targetLng: target.lng,
+    startMs: nowMs,
+    endMs,
+    stayMode: p.stayMode,
+    maxWalkMeters: p.maxWalkMeters,
+    vehicleType: state.vehicleType,
+    index: state.index,
+    carparks: state.carparks,
+    bayStats: state.bayStats,
+    waitWindow: state.waitWindow,
+    topupGrace: state.topupGrace,
+    lang: state.lang,
+  });
+
+  p.lastPlans = result.plans;
+
+  const metaEl = document.getElementById("plannerMetaBar");
+  if (metaEl) {
+    const cpTag = state.carparksSource === "DATA.GOV.HK" ? (isZh ? "實時" : "Live") : isZh ? "示範" : "Demo";
+    metaEl.textContent = isZh
+      ? `已分析 ${result.meta.candidateBays} 個咪錶位 ＋ ${result.meta.candidateCarparks} 個停車場（${cpTag}）· 排除疑似壞感應器`
+      : `Analyzed ${result.meta.candidateBays} meters + ${result.meta.candidateCarparks} car parks (${cpTag}) · suspect sensors excluded`;
+  }
+
+  const listEl = document.getElementById("plannerCardsList");
+  if (!listEl) return;
+
+  if (result.plans.length === 0) {
+    listEl.innerHTML = `<div class="planner-empty">${
+      isZh
+        ? `方圓 ${p.maxWalkMeters} 米內暫無合適泊車方案。建議放寬步行距離至 800m 或在地圖移至目標街道。`
+        : `No matching options within ${p.maxWalkMeters}m. Try 800m walk range or pan map to target street.`
+    }</div>`;
+    return;
+  }
+
+  const rankLabels = ["A", "B", "C"];
+  listEl.innerHTML = result.plans
+    .map((plan, idx) => {
+      const rank = rankLabels[idx] || String(idx + 1);
+      const kindCls = plan.kind;
+      const kindTxt =
+        plan.kind === "bridge"
+          ? isZh
+            ? "免費時段銜接"
+            : "Free-Period Bridge"
+          : plan.kind === "relay"
+          ? isZh
+            ? "合法換位接力"
+            : "Legal Bay Relay"
+          : isZh
+          ? "附近時租停車場"
+          : "Nearby Car Park";
+
+      const costHtml = !plan.priceKnown
+        ? `<div class="plan-cost-val unknown-cost">${isZh ? "價錢未提供" : "Rate N/A"}</div><div class="plan-cost-sub">${isZh ? "見現場收費牌" : "See on-site"}</div>`
+        : plan.totalCost === 0
+        ? `<div class="plan-cost-val free-cost">$0</div><div class="plan-cost-sub">${isZh ? "免費時段" : "Free"}</div>`
+        : `<div class="plan-cost-val">$${plan.totalCost}</div><div class="plan-cost-sub">${
+            plan.type === "carpark"
+              ? plan.usedNightPark
+                ? isZh
+                  ? "夜泊優惠"
+                  : "Night park"
+                : `$${plan.hourlyRate}/${isZh ? "小時" : "hr"}`
+              : isZh
+              ? "預計錶費"
+              : "Est. meter"
+          }</div>`;
+
+      let title = "";
+      let sub = "";
+      const metrics = [];
+      metrics.push(
+        `<span class="plan-metric-chip">${isZh ? `步行 ${plan.walkMins} 分鐘 (${plan.distMeters}m)` : `${plan.walkMins}m walk (${plan.distMeters}m)`}</span>`
+      );
+
+      if (plan.type === "meter") {
+        const b = plan.bay;
+        title = isZh
+          ? `${b.streetTc || formatTitleCase(b.street)} · 錶位 ${b.id}`
+          : `${formatTitleCase(b.street)} · Bay ${b.id}`;
+        const lppTxt = formatTimerMinsLabel(b.lpp, state.lang);
+        sub = isZh
+          ? `${lppTxt}咪錶 · 現況：${plan.cls.statusLabel}${plan.freeCount > 0 ? `（同街 ${plan.freeCount} 空位）` : ""}`
+          : `${lppTxt} meter · Now: ${plan.cls.statusLabel}${plan.freeCount > 0 ? ` (${plan.freeCount} free on street)` : ""}`;
+
+        metrics.push(
+          `<span class="plan-metric-chip${plan.hopCount === 0 ? " good" : ""}">${
+            plan.hopCount === 0
+              ? isZh
+                ? "0 次換位"
+                : "0 bay hops"
+              : isZh
+              ? `需換位 ${plan.hopCount} 次`
+              : `${plan.hopCount} bay hop${plan.hopCount > 1 ? "s" : ""}`
+          }</span>`
+        );
+        if (b.lpp >= 120) {
+          metrics.push(`<span class="plan-metric-chip good">${isZh ? "2小時長錶" : "2h Meter"}</span>`);
+        }
+        if (plan.hitsNoParking) {
+          metrics.push(`<span class="plan-metric-chip warn">${isZh ? "含禁泊時段" : "Hits No-Park"}</span>`);
+        }
+      } else {
+        const cp = plan.carpark;
+        title = isZh ? cp.nameTc || cp.nameEn : cp.nameEn || cp.nameTc;
+        sub = isZh ? cp.addressTc || cp.addressEn : cp.addressEn || cp.addressTc;
+        const vacTxt =
+          cp.vacancy > 0
+            ? isZh
+              ? `實時空位 ${cp.vacancy}`
+              : `${cp.vacancy} live spaces`
+            : isZh
+            ? "空位數未提供"
+            : "Vacancy N/A";
+        metrics.push(`<span class="plan-metric-chip good">${vacTxt}</span>`);
+        metrics.push(`<span class="plan-metric-chip good">${isZh ? "免換位" : "No hops"}</span>`);
+      }
+
+      const tlRows = plan.steps
+        .slice(0, 6)
+        .map((st) => {
+          const costTag = st.cost > 0 ? `$${st.cost}` : st.action === "free" ? "$0" : "";
+          return (
+            `<div class="tl-row">` +
+            `<span class="tl-time">${formatHktHHMM(st.atMs)}</span>` +
+            `<span class="tl-dot ${escapeHtml(st.action)}"></span>` +
+            `<span class="tl-text">${escapeHtml(formatPlanStepLabel(st.action, isZh))}</span>` +
+            `<span class="tl-cost">${escapeHtml(costTag)}</span>` +
+            `</div>`
+          );
+        })
+        .join("");
+
+      const gmapsUrl = `https://www.google.com/maps/dir/?api=1&destination=${plan.lat},${plan.lng}&travelmode=driving`;
+      const actionHtml =
+        plan.type === "meter"
+          ? `<button type="button" class="btn-primary" data-plan-start="${idx}">${isZh ? "開始此方案" : "Start Plan"}</button>` +
+            `<button type="button" class="btn-secondary" data-plan-route="${idx}">${isZh ? "地圖睇路線" : "Map Route"}</button>` +
+            `<a class="plan-nav-link" href="${gmapsUrl}" target="_blank" rel="noopener noreferrer">${isZh ? "導航" : "Go"}</a>`
+          : `<button type="button" class="btn-primary" data-plan-route="${idx}">${isZh ? "地圖睇路線" : "Map Route"}</button>` +
+            `<a class="plan-nav-link" href="${gmapsUrl}" target="_blank" rel="noopener noreferrer">${isZh ? "Google Maps 導航" : "Google Maps"}</a>`;
+
+      return (
+        `<article class="plan-card rank-${idx + 1}">` +
+        `<div class="plan-card-top">` +
+        `<div>` +
+        `<div class="plan-badges">` +
+        `<span class="plan-rank-pill">${isZh ? `方案 ${rank}` : `Plan ${rank}`}</span>` +
+        `<span class="plan-kind-pill ${kindCls}">${kindTxt}</span>` +
+        `</div>` +
+        `<h3 class="plan-title">${escapeHtml(title)}</h3>` +
+        `<div class="plan-sub">${escapeHtml(sub)}</div>` +
+        `</div>` +
+        `<div class="plan-cost-box">${costHtml}</div>` +
+        `</div>` +
+        `<div class="plan-metrics">${metrics.join("")}</div>` +
+        `<div class="plan-timeline">${tlRows}</div>` +
+        `<div class="plan-actions">${actionHtml}</div>` +
+        `</article>`
+      );
+    })
+    .join("");
+}
+
+function openBayHopModal(nowMs = Date.now()) {
+  if (!bayHopModal) return;
+  const isZh = state.lang === "zh";
+  const t = state.meterTimer;
+
+  // Determine search origin: timer bay coords -> bay in index -> GPS -> map center
+  let originLat = t.bayLat;
+  let originLng = t.bayLng;
+  if (!Number.isFinite(originLat) || !Number.isFinite(originLng)) {
+    const b = t.bayId ? state.index.byId.get(t.bayId) : null;
+    if (b) {
+      originLat = b.lat;
+      originLng = b.lng;
+    } else if (userGpsMarker) {
+      const ll = userGpsMarker.getLatLng();
+      originLat = ll.lat;
+      originLng = ll.lng;
+    } else {
+      const c = map.getCenter();
+      originLat = c.lat;
+      originLng = c.lng;
+    }
+  }
+
+  const res = findBayHopCandidates(originLat, originLng, t.bayId || null, nowMs, {
+    index: state.index,
+    carparks: state.carparks,
+    bayStats: state.bayStats,
+    vehicleType: state.vehicleType,
+    waitWindow: state.waitWindow,
+    topupGrace: state.topupGrace,
+    maxBayDist: 200,
+    maxCarparkDist: 450,
+    lang: state.lang,
+  });
+
+  const bayListEl = document.getElementById("bayHopBayList");
+  if (bayListEl) {
+    if (res.bays.length === 0) {
+      bayListEl.innerHTML = `<div class="shortcut-empty">${
+        isZh
+          ? "200 米內暫無確認空位或快到期咪錶，可參考下方附近停車場或返回地圖搜尋。"
+          : "No confirmed free / due-soon meters within 200m. Check fallback car parks below."
+      }</div>`;
+    } else {
+      bayListEl.innerHTML = res.bays
+        .map((alt) => {
+          const isFree = alt.cls.tier === "free";
+          const badgeCls = isFree ? "free" : "prime";
+          const badgeTxt = isFree ? (isZh ? "空位" : "FREE") : isZh ? "快到期" : "DUE";
+          const stName = isZh
+            ? alt.bay.streetTc || formatTitleCase(alt.bay.street)
+            : formatTitleCase(alt.bay.street);
+          const gUrl = `https://www.google.com/maps/dir/?api=1&destination=${alt.bay.lat},${alt.bay.lng}&travelmode=driving`;
+          return (
+            `<div class="bayhop-item">` +
+            `<div class="bayhop-info">` +
+            `<div class="bayhop-top">` +
+            `<span class="redirect-badge ${badgeCls}">${badgeTxt}</span>` +
+            `<span>${escapeHtml(stName)} · ${escapeHtml(alt.bay.id)}</span>` +
+            `</div>` +
+            `<div class="bayhop-meta">${alt.distMeters}m · ${isZh ? `步行約 ${alt.walkMins} 分鐘` : `~${alt.walkMins}m walk`} · ${formatTimerMinsLabel(alt.bay.lpp, state.lang)}</div>` +
+            `</div>` +
+            `<div class="bayhop-btns">` +
+            `<button type="button" class="redirect-btn" data-hop-bay="${escapeHtml(alt.bay.id)}">${isZh ? "換此位" : "Use"}</button>` +
+            `<a class="redirect-go" href="${gUrl}" target="_blank" rel="noopener noreferrer">${isZh ? "導航" : "Go"}</a>` +
+            `</div>` +
+            `</div>`
+          );
+        })
+        .join("");
+    }
+  }
+
+  const cpWrap = document.getElementById("bayHopCarparkWrap");
+  const cpList = document.getElementById("bayHopCarparkList");
+  if (cpWrap && cpList) {
+    if (res.carparks.length === 0) {
+      cpWrap.hidden = true;
+      cpList.innerHTML = "";
+    } else {
+      cpWrap.hidden = false;
+      cpList.innerHTML = res.carparks
+        .map((item) => {
+          const cp = item.carpark;
+          const name = isZh ? cp.nameTc || cp.nameEn : cp.nameEn || cp.nameTc;
+          const priceTxt = item.hasPrice
+            ? `$${cp.hourlyRate}/${isZh ? "小時" : "hr"}`
+            : isZh
+            ? "價錢未提供（見現場）"
+            : "Rate N/A (see on-site)";
+          const vacTxt =
+            cp.vacancy > 0
+              ? isZh
+                ? `空位 ${cp.vacancy}`
+                : `${cp.vacancy} free`
+              : isZh
+              ? "空位未提供"
+              : "Vacancy N/A";
+          const gUrl = `https://www.google.com/maps/dir/?api=1&destination=${cp.lat},${cp.lng}&travelmode=driving`;
+          return (
+            `<div class="bayhop-item">` +
+            `<div class="bayhop-info">` +
+            `<div class="bayhop-top"><span>${escapeHtml(name)}</span></div>` +
+            `<div class="bayhop-meta">${item.distMeters}m · ${vacTxt} · ${priceTxt}</div>` +
+            `</div>` +
+            `<div class="bayhop-btns">` +
+            `<a class="redirect-go" href="${gUrl}" target="_blank" rel="noopener noreferrer">${isZh ? "導航" : "Go"}</a>` +
+            `</div>` +
+            `</div>`
+          );
+        })
+        .join("");
+    }
+  }
+
+  if (settingsModal) settingsModal.classList.remove("open");
+  if (shortcutModal) shortcutModal.classList.remove("open");
+  detailSheet.classList.remove("open");
+  backdrop.classList.add("open");
+  bayHopModal.classList.add("open");
 }
 
 let toastTimer = null;
@@ -2488,9 +3241,181 @@ onId("baySearchForm", "submit", (e) => {
   if (inp) jumpToQuery(inp.value);
 });
 
-// 2-Tab Switcher (Map <-> Simple Parking Meter Timer)
+// 3-Tab Switcher (Map / Smart Stay Planner / Simple Parking Meter Timer)
 onId("tabMapBtn", "click", () => setActiveTab("map"));
+onId("tabPlannerBtn", "click", () => setActiveTab("planner"));
 onId("tabTimerBtn", "click", () => setActiveTab("timer"));
+
+// Smart Stay Planner Controls
+onId("plannerDestForm", "submit", (e) => {
+  e.preventDefault();
+  const inp = document.getElementById("plannerDestInput");
+  const q = inp ? inp.value.trim() : "";
+  const isZh = state.lang === "zh";
+  if (!q) {
+    state.planner.destLat = null;
+    state.planner.destLng = null;
+    state.planner.destLabel = "";
+    renderSmartStayPlanner();
+    return;
+  }
+  const match = state.index.search(q);
+  if (!match || !match.bay) {
+    showToast(isZh ? `找不到目的地「${q}」` : `Destination "${q}" not found`);
+    return;
+  }
+  const b = match.bay;
+  state.planner.destLat = b.lat;
+  state.planner.destLng = b.lng;
+  state.planner.destLabel = isZh
+    ? b.streetTc || formatTitleCase(b.street) || b.id
+    : formatTitleCase(b.street) || b.id;
+  renderSmartStayPlanner();
+  showToast(isZh ? `目的地已設為：${state.planner.destLabel}` : `Destination set: ${state.planner.destLabel}`);
+});
+
+onId("plannerUseCenterBtn", "click", () => {
+  state.planner.destLat = null;
+  state.planner.destLng = null;
+  state.planner.destLabel = "";
+  const inp = document.getElementById("plannerDestInput");
+  if (inp) inp.value = "";
+  renderSmartStayPlanner();
+});
+
+onId("plannerUseGpsBtn", "click", () => {
+  const isZh = state.lang === "zh";
+  if (userGpsMarker) {
+    const ll = userGpsMarker.getLatLng();
+    state.planner.destLat = ll.lat;
+    state.planner.destLng = ll.lng;
+    state.planner.destLabel = isZh ? "我的 GPS 位置" : "My GPS Location";
+    renderSmartStayPlanner();
+    return;
+  }
+  if (!navigator.geolocation) {
+    showToast(isZh ? "此瀏覽器不支援 GPS 定位" : "GPS not supported");
+    return;
+  }
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      state.planner.destLat = pos.coords.latitude;
+      state.planner.destLng = pos.coords.longitude;
+      state.planner.destLabel = isZh ? "我的 GPS 位置" : "My GPS Location";
+      renderSmartStayPlanner();
+      showToast(isZh ? "已使用 GPS 作為目的地" : "Using GPS as destination");
+    },
+    () => {
+      showToast(isZh ? "未能取得 GPS，將使用目前地圖中心" : "GPS unavailable — using map center");
+    },
+    { enableHighAccuracy: true, timeout: 7000 }
+  );
+});
+
+onId("plannerStayRow", "click", (e) => {
+  const btn = e.target.closest(".planner-seg-btn");
+  if (!btn) return;
+  const mode = btn.dataset.stayMode;
+  if (mode === "overnight") {
+    state.planner.stayMode = "overnight";
+  } else {
+    state.planner.stayMode = "hours";
+    const h = Number(btn.dataset.stayHrs);
+    if (h >= 1 && h <= 12) state.planner.durationHours = h;
+  }
+  renderSmartStayPlanner();
+});
+
+onId("plannerHoursSelect", "change", (e) => {
+  const h = Number(e.target.value);
+  if (h >= 1 && h <= 12) {
+    state.planner.stayMode = "hours";
+    state.planner.durationHours = h;
+    renderSmartStayPlanner();
+  }
+});
+
+onId("plannerOvernightTime", "change", (e) => {
+  if (e.target.value) {
+    state.planner.stayMode = "overnight";
+    state.planner.overnightTime = e.target.value;
+    renderSmartStayPlanner();
+  }
+});
+
+onId("plannerWalkRow", "click", (e) => {
+  const btn = e.target.closest("[data-walk-m]");
+  if (!btn) return;
+  const m = Number(btn.dataset.walkM);
+  if ([200, 400, 800].includes(m)) {
+    state.planner.maxWalkMeters = m;
+    renderSmartStayPlanner();
+  }
+});
+
+onId("plannerCardsList", "click", (e) => {
+  const startBtn = e.target.closest("[data-plan-start]");
+  if (startBtn) {
+    const idx = Number(startBtn.dataset.planStart);
+    const plan = state.planner.lastPlans[idx];
+    if (plan) applySmartStayPlan(plan);
+    return;
+  }
+  const routeBtn = e.target.closest("[data-plan-route]");
+  if (routeBtn) {
+    const idx = Number(routeBtn.dataset.planRoute);
+    const plan = state.planner.lastPlans[idx];
+    if (plan) showWalkingRouteOnMap(plan);
+  }
+});
+
+onId("routeBannerCloseBtn", "click", clearWalkingRouteOnMap);
+
+onId("timerPlanMapBtn", "click", () => {
+  const t = state.meterTimer;
+  if (t.bayId) {
+    jumpToShortcutBay(t.bayId);
+  } else {
+    setActiveTab("map");
+  }
+});
+
+onId("timerBayHopNowBtn", "click", () => openBayHopModal(Date.now()));
+onId("closeBayHopModalBtn", "click", closeOverlays);
+
+onId("bayHopBayList", "click", (e) => {
+  const btn = e.target.closest("[data-hop-bay]");
+  if (!btn || !btn.dataset.hopBay) return;
+  const target = state.index.byId.get(btn.dataset.hopBay.toUpperCase());
+  closeOverlays();
+  if (target) {
+    const lpp = [30, 60, 120].includes(Number(target.lpp)) ? Number(target.lpp) : 120;
+    const label = state.lang === "zh" ? target.streetTc || formatTitleCase(target.street) : formatTitleCase(target.street);
+    state.meterTimer = sanitizeMeterTimer({
+      active: false,
+      bayId: target.id,
+      bayLabel: label,
+      bayLat: target.lat,
+      bayLng: target.lng,
+      lpp,
+      maxTopups: 1,
+      planSteps: state.meterTimer.planSteps,
+      planEndMs: state.meterTimer.planEndMs,
+    });
+    state.timerWarned10 = false;
+    state.timerWarned0 = false;
+    state.timerBayHopAlerted = false;
+    savePrefs();
+    syncTimerInterval();
+    setActiveTab("timer");
+    renderMeterTimer();
+    showToast(
+      state.lang === "zh"
+        ? `已切換至新錶位 ${target.id}，泊好車後按「開始入錶」`
+        : `Switched timer to Bay ${target.id} — tap Start Meter once parked`
+    );
+  }
+});
 
 // Monitored Meter Shortcuts (Add, Jump, Remove, Detail Sheet Pin & Quick Timer)
 onId("addShortcutBtn", "click", openShortcutModal);
@@ -2822,6 +3747,9 @@ window.__PARKING_EASY_DEBUG__ = () => {
     meterTimerActive: state.meterTimer.active,
     meterTimerPaidCount: snap.paidCount,
     meterTimerTopupsLeft: snap.topupsLeft,
+    carparksCount: state.carparks.length,
+    plannerPlansCount: state.planner.lastPlans.length,
+    routeActive: Boolean(state.activeRoute),
   };
 };
 
@@ -2849,6 +3777,7 @@ if (state.startArea === "gps" && navigator.geolocation) {
   );
 }
 
-// Initial load (stats load non-blocking in parallel)
+// Initial load (stats & carparks load non-blocking in parallel)
 loadData(false);
 loadBayStats(false);
+loadCarparks(false);

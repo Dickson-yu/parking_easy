@@ -1528,11 +1528,11 @@ input[type="range"].wait-slider::-moz-range-thumb {
   border-color: var(--ink-mid);
 }
 
-/* 2-Tab Bar (Map vs Simple Meter Timer) */
+/* 3-Tab Bar (Map / Smart Stay Planner / Simple Meter Timer) */
 .tab-bar {
   pointer-events: auto;
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
   padding: 3px;
   background: rgba(250, 248, 245, 0.94);
@@ -1874,6 +1874,516 @@ input[type="range"].wait-slider::-moz-range-thumb {
 .timer-log-mins {
   color: #166534;
   font-weight: 700;
+}
+
+/* Smart Stay Planner Tab (長泊規劃) */
+.planner-view {
+  position: absolute;
+  inset: 0;
+  z-index: 460;
+  background: var(--bg-linen);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: calc(max(10px, env(safe-area-inset-top)) + 114px) 12px calc(max(20px, env(safe-area-inset-bottom)) + 28px);
+}
+.planner-view[hidden] {
+  display: none !important;
+}
+.planner-container {
+  max-width: 520px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.planner-form-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 13px;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.planner-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.planner-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.planner-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ink-mid);
+}
+.planner-window-badge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+.planner-dest-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.planner-input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-linen);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.planner-input:focus {
+  outline: none;
+  border-color: var(--ink);
+  background: var(--surface);
+}
+.planner-mini-btn {
+  appearance: none;
+  border: 1px solid var(--ink);
+  background: var(--ink);
+  color: #FFFFFF;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 6px 9px;
+  border-radius: 9px;
+  cursor: pointer;
+  white-space: nowrap;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.planner-mini-btn.ghost {
+  background: var(--bg-linen);
+  color: var(--ink);
+  border-color: var(--border-strong);
+}
+.planner-dest-meta {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.planner-seg-group {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 5px;
+}
+#plannerWalkRow.planner-seg-group {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.planner-seg-btn {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-linen);
+  color: var(--ink-mid);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 700;
+  padding: 7px 4px;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.planner-seg-btn.active {
+  background: var(--ink);
+  color: #FFFFFF;
+  border-color: var(--ink);
+}
+.planner-seg-btn.overnight.active {
+  background: #312E81;
+  border-color: #312E81;
+}
+.planner-sub-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 2px;
+}
+.planner-sub-row[hidden] {
+  display: none !important;
+}
+.planner-sub-lbl {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-mid);
+}
+.planner-select,
+.planner-time-input {
+  padding: 5px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--bg-linen);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 700;
+}
+.planner-meta-bar {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-mid);
+  padding: 0 2px;
+}
+.planner-cards-list {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.plan-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 13px;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.plan-card.rank-1 {
+  border-color: rgba(22, 101, 52, 0.35);
+  box-shadow: 0 4px 14px rgba(22, 101, 52, 0.08);
+}
+.plan-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.plan-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.plan-rank-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--ink);
+  color: #FFFFFF;
+}
+.plan-kind-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+.plan-kind-pill.bridge {
+  background: rgba(22, 163, 74, 0.14);
+  color: #166534;
+}
+.plan-kind-pill.relay {
+  background: rgba(217, 119, 6, 0.14);
+  color: #B45309;
+}
+.plan-kind-pill.carpark {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1D4ED8;
+}
+.plan-cost-box {
+  text-align: right;
+  flex-shrink: 0;
+}
+.plan-cost-val {
+  font-family: var(--font-mono);
+  font-size: 18px;
+  font-weight: 800;
+  color: var(--ink);
+  line-height: 1.1;
+}
+.plan-cost-val.free-cost {
+  color: #166534;
+}
+.plan-cost-val.unknown-cost {
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ink-muted);
+}
+.plan-cost-sub {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+.plan-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 800;
+  color: var(--ink);
+  line-height: 1.25;
+}
+.plan-sub {
+  font-size: 11.5px;
+  color: var(--ink-mid);
+  margin-top: 2px;
+}
+.plan-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.plan-metric-chip {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--bg-linen);
+  border: 1px solid var(--border);
+  color: var(--ink-mid);
+}
+.plan-metric-chip.good {
+  background: rgba(22, 163, 74, 0.1);
+  border-color: rgba(22, 163, 74, 0.25);
+  color: #166534;
+}
+.plan-metric-chip.warn {
+  background: rgba(220, 38, 38, 0.1);
+  border-color: rgba(220, 38, 38, 0.25);
+  color: #B91C1C;
+}
+.plan-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+}
+.tl-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+}
+.tl-time {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--ink);
+  min-width: 44px;
+}
+.tl-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--ink-mid);
+}
+.tl-dot.pay { background: var(--ink); }
+.tl-dot.topup { background: #2563EB; }
+.tl-dot.hop { background: #D97706; }
+.tl-dot.free { background: #16A34A; }
+.tl-dot.no_parking { background: #DC2626; }
+.tl-dot.carpark_in { background: #1D4ED8; }
+.tl-text {
+  color: var(--ink-mid);
+  font-weight: 600;
+  flex: 1;
+}
+.tl-cost {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.plan-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.plan-actions .btn-primary {
+  flex: 1;
+  min-width: 110px;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+.plan-actions .btn-secondary {
+  flex: 1;
+  width: auto;
+  min-width: 96px;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+.plan-nav-link {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: var(--bg-linen);
+  border: 1px solid var(--border-strong);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 700;
+  text-decoration: none;
+}
+.planner-empty {
+  text-align: center;
+  padding: 24px 16px;
+  background: var(--surface);
+  border: 1px dashed var(--border-strong);
+  border-radius: 14px;
+  font-size: 12.5px;
+  color: var(--ink-mid);
+}
+
+/* Timer Active Smart Stay Plan Banner */
+.timer-plan-banner {
+  background: rgba(49, 46, 129, 0.06);
+  border: 1px solid rgba(49, 46, 129, 0.22);
+  border-radius: 14px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.timer-plan-banner[hidden] {
+  display: none !important;
+}
+.timer-plan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.timer-plan-title {
+  font-size: 12px;
+  font-weight: 800;
+  color: #312E81;
+}
+.timer-plan-actions {
+  display: flex;
+  gap: 5px;
+}
+.timer-plan-next {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-mid);
+  line-height: 1.4;
+}
+
+/* Floating Walking Route Banner on Map */
+.route-banner {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  top: calc(max(10px, env(safe-area-inset-top)) + 160px);
+  max-width: 460px;
+  margin: 0 auto;
+  z-index: 455;
+  background: rgba(250, 248, 245, 0.96);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(37, 99, 235, 0.35);
+  border-radius: 14px;
+  padding: 9px 11px;
+  box-shadow: var(--shadow-md);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.route-banner[hidden] {
+  display: none !important;
+}
+.route-banner-info {
+  min-width: 0;
+  flex: 1;
+}
+.route-banner-title {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.route-banner-sub {
+  font-size: 11px;
+  color: var(--ink-mid);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.route-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* 15-Minute Bay-Hop Relay Modal */
+.bayhop-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 8px;
+}
+.bayhop-cp-wrap {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.bayhop-cp-wrap[hidden] {
+  display: none !important;
+}
+.bayhop-section-title {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: #1D4ED8;
+  margin-bottom: 4px;
+}
+.bayhop-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 11px;
+  background: var(--bg-linen);
+  border: 1px solid var(--border);
+}
+.bayhop-info {
+  min-width: 0;
+  flex: 1;
+}
+.bayhop-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.bayhop-meta {
+  font-size: 11px;
+  color: var(--ink-mid);
+  margin-top: 2px;
+}
+.bayhop-btns {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
 }
 
 /* Toast */
