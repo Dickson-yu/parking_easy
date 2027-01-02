@@ -1960,12 +1960,22 @@ function addShortcutByQuery(rawQuery, rawLabel = "") {
   const isZh = state.lang === "zh";
   const q = String(rawQuery || "").trim();
   if (!q) return false;
+  const fuzzyHits = searchPlacesFuzzy(q, {
+    index: state.index,
+    carparks: state.carparks,
+    hkStreets: state.hkStreets,
+    limit: 6,
+  });
+  const bayMatch = fuzzyHits.find((h) => h && h.bay);
+  if (bayMatch && bayMatch.bay) {
+    return addShortcutEntry(bayMatch.bay, rawLabel);
+  }
   const result = state.index.search(q);
   if (!result || !result.bay) {
     showToast(
       isZh
-        ? `找不到「${q}」— 請輸入錶位編號（例：2729A）`
-        : `"${q}" not found — enter a bay or pole ID (e.g. 2729A)`
+        ? `找不到「${q}」— 請輸入錶位編號或街名（例：2729A / 羅富國徑）`
+        : `"${q}" not found — enter a bay, pole ID, or street (e.g. 2729A)`
     );
     return false;
   }
