@@ -51,6 +51,7 @@ const OCC_CACHE_TTL_MS = 50 * 1000; // 50s (< 60s poll interval to eliminate TTL
 const CARPARK_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 const BAY_STATS_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const BAY_STATS_URL = "./data/bay-stats.json?v=20270102ux";
+const HK_STREETS_URL = "./data/hk-streets.json?v=20270102ux";
 const PROXY_TIMEOUT_MS = 10000;
 const DIRECT_TIMEOUT_MS = 15000;
 const STREET_ZOOM_THRESHOLD = 17;
@@ -511,6 +512,7 @@ const state = {
   carparks: REAL_HK_DEMO_CARPARKS,
   carparksSource: "demo",
   carparksLoadedAt: 0,
+  hkStreets: Array.isArray(window.__EMBEDDED_HK_STREETS__) ? window.__EMBEDDED_HK_STREETS__ : [],
   planner: {
     destLabel: "",
     destLat: null,
@@ -3278,6 +3280,22 @@ function selectPlannerSearchItem(item) {
   showToast(isZh ? `目的地已設為：${title}` : `Destination set: ${title}`);
 }
 
+async function loadHkStreets() {
+  if (state.hkStreets.length > 0) return;
+  const isHttp = window.location.protocol === "http:" || window.location.protocol === "https:";
+  if (!isHttp) return;
+  try {
+    const r = await fetchWithTimeout(HK_STREETS_URL, {}, 6000);
+    if (!r.ok) return;
+    const arr = await r.json();
+    if (Array.isArray(arr) && arr.length > 0) {
+      state.hkStreets = arr;
+    }
+  } catch {
+    /* ignore offline */
+  }
+}
+
 function bindSmartAutocomplete(inputId, suggestId, onSelect) {
   const inp = document.getElementById(inputId);
   const box = document.getElementById(suggestId);
@@ -3325,12 +3343,14 @@ function bindSmartAutocomplete(inputId, suggestId, onSelect) {
     const local = searchPlacesFuzzy(q, {
       index: state.index,
       carparks: state.carparks,
+      hkStreets: state.hkStreets,
       limit: 6,
     });
     renderList(local);
 
     clearTimeout(debounceId);
-    if (local.length < 3 && q.length >= 2) {
+    const needsCloud = local.length < 3 || (local[0] && local[0].score < 85);
+    if (needsCloud && q.length >= 2) {
       const seq = ++reqSeq;
       debounceId = setTimeout(async () => {
         const cloud = await fetchGeocodeCloud(q);
@@ -3360,6 +3380,7 @@ function bindSmartAutocomplete(inputId, suggestId, onSelect) {
       const local = searchPlacesFuzzy(q, {
         index: state.index,
         carparks: state.carparks,
+        hkStreets: state.hkStreets,
         limit: 6,
       });
       if (local.length > 0) {
@@ -3373,7 +3394,7 @@ function bindSmartAutocomplete(inputId, suggestId, onSelect) {
       }
       showToast(
         state.lang === "zh"
-          ? `找不到「${q}」— 試試輸入地標、商場、街道或縮寫（如 CWB / 時代廣場）`
+          ? `找不到「${q}」— 試試輸入地標、商場、街道或縮寫（如 CWB / 教育路 / 時代廣場）`
           : `"${q}" not found — try a landmark, mall, street, or CWB/TST/MK`
       );
       return false;
@@ -3969,7 +3990,8 @@ if (state.startArea === "gps" && navigator.geolocation) {
   );
 }
 
-// Initial load (stats & carparks load non-blocking in parallel)
+// Initial load (stats, carparks & full-HK street directory load non-blocking in parallel)
 loadData(false);
 loadBayStats(false);
 loadCarparks(false);
+loadHkStreets();

@@ -2329,6 +2329,23 @@ export const HK_LANDMARKS = [
   { tc: "元朗 YOHO", en: "Yuen Long / YOHO Mall", alias: "yl 元朗 良業街 朗屏", subTc: "元朗區", subEn: "Yuen Long", lat: 22.4445, lng: 114.0355 },
   { tc: "天水圍", en: "Tin Shui Wai", alias: "tsw 銀座 +woo", subTc: "元朗區", subEn: "Yuen Long", lat: 22.4573, lng: 114.0036 },
   { tc: "東涌東薈城", en: "Citygate Outlets Tung Chung", alias: "tc 東涌 機場 airport", subTc: "離島區", subEn: "Islands", lat: 22.2896, lng: 113.9409 },
+
+  // Major HK Commercial & Dining Streets (often no meters directly on road — maps to nearby side-street meters)
+  { tc: "教育路", en: "Kau Yuk Road", alias: "元朗教育路 千色匯 嘉城廣場 安康路 馬田路", subTc: "元朗", subEn: "Yuen Long", lat: 22.4430, lng: 114.0265 },
+  { tc: "大棠路", en: "Tai Tong Road", alias: "元朗大棠路 紅棉圍 金祥坊", subTc: "元朗", subEn: "Yuen Long", lat: 22.4416, lng: 114.0289 },
+  { tc: "又新街", en: "Yau San Street", alias: "元朗又新街 食街 建業街", subTc: "元朗", subEn: "Yuen Long", lat: 22.4426, lng: 114.0315 },
+  { tc: "合益路", en: "Hop Yick Road", alias: "元朗合益路 合益廣場", subTc: "元朗", subEn: "Yuen Long", lat: 22.4422, lng: 114.0306 },
+  { tc: "青山公路元朗段", en: "Castle Peak Road - Yuen Long", alias: "元朗大馬路 大馬路", subTc: "元朗", subEn: "Yuen Long", lat: 22.4446, lng: 114.0278 },
+  { tc: "彌敦道", en: "Nathan Road", alias: "尖沙咀 佐敦 油麻地 旺角 太子", subTc: "油尖旺區", subEn: "Yau Tsim Mong", lat: 22.3082, lng: 114.1714 },
+  { tc: "廣東道", en: "Canton Road", alias: "尖沙咀 海港城", subTc: "尖沙咀", subEn: "Tsim Sha Tsui", lat: 22.2977, lng: 114.1689 },
+  { tc: "亞皆老街", en: "Argyle Street", alias: "旺角 朗豪坊", subTc: "旺角", subEn: "Mong Kok", lat: 22.3193, lng: 114.1704 },
+  { tc: "西洋菜南街", en: "Sai Yeung Choi Street South", alias: "旺角 菜街", subTc: "旺角", subEn: "Mong Kok", lat: 22.3186, lng: 114.1701 },
+  { tc: "軒尼詩道", en: "Hennessy Road", alias: "灣仔 銅鑼灣 sogo", subTc: "灣仔區", subEn: "Wan Chai", lat: 22.2788, lng: 114.1795 },
+  { tc: "怡和街", en: "Yee Wo Street", alias: "銅鑼灣 崇光", subTc: "銅鑼灣", subEn: "Causeway Bay", lat: 22.2797, lng: 114.1858 },
+  { tc: "皇后大道中", en: "Queen's Road Central", alias: "中環 置地", subTc: "中環", subEn: "Central", lat: 22.2825, lng: 114.1563 },
+  { tc: "德輔道中", en: "Des Voeux Road Central", alias: "中環 上環", subTc: "中環", subEn: "Central", lat: 22.2836, lng: 114.1570 },
+  { tc: "英皇道", en: "King's Road", alias: "北角 炮台山 鰂魚涌 太古", subTc: "東區", subEn: "Eastern", lat: 22.2909, lng: 114.2008 },
+  { tc: "開源道", en: "Hoi Yuen Road", alias: "觀塘 工業區 apm", subTc: "觀塘", subEn: "Kwun Tong", lat: 22.3106, lng: 114.2256 },
 ];
 
 const SIMP_TO_TRAD_MAP = {
@@ -2466,7 +2483,7 @@ function scoreFuzzyTarget(qNorm, qCompact, tokens, targetNorm) {
  * Bay/Pole IDs, HK Landmarks/MTR/Abbreviations, 576 Carparks, Meter Streets & Districts.
  */
 export function searchPlacesFuzzy(rawQuery, opts = {}) {
-  const { index = null, carparks = [], limit = 6 } = opts;
+  const { index = null, carparks = [], hkStreets = [], limit = 6 } = opts;
   const qRaw = String(rawQuery || "").trim();
   if (!qRaw) return [];
 
@@ -2533,7 +2550,7 @@ export function searchPlacesFuzzy(rawQuery, opts = {}) {
   // 2. Built-in HK Landmarks, MTR Stations & Abbreviations
   for (let i = 0; i < HK_LANDMARKS.length; i++) {
     const lm = HK_LANDMARKS[i];
-    const hay = normalizeSearchText(`${lm.tc} ${lm.en} ${lm.alias || ""} ${lm.subTc} ${lm.subEn}`);
+    const hay = lm._hay || (lm._hay = normalizeSearchText(`${lm.tc} ${lm.en} ${lm.alias || ""} ${lm.subTc} ${lm.subEn}`));
     const sc = scoreFuzzyTarget(qNorm, qCompact, tokens, hay);
     if (sc >= 42) {
       candidates.push({
@@ -2553,7 +2570,7 @@ export function searchPlacesFuzzy(rawQuery, opts = {}) {
   for (let i = 0; i < carparks.length; i++) {
     const cp = carparks[i];
     if (!cp || !Number.isFinite(cp.lat)) continue;
-    const hay = normalizeSearchText(`${cp.nameTc || ""} ${cp.nameEn || ""} ${cp.addressTc || ""} ${cp.addressEn || ""} ${cp.districtTc || ""}`);
+    const hay = cp._hay || (cp._hay = normalizeSearchText(`${cp.nameTc || ""} ${cp.nameEn || ""} ${cp.addressTc || ""} ${cp.addressEn || ""} ${cp.districtTc || ""}`));
     const sc = scoreFuzzyTarget(qNorm, qCompact, tokens, hay);
     if (sc >= 48) {
       candidates.push({
@@ -2573,7 +2590,7 @@ export function searchPlacesFuzzy(rawQuery, opts = {}) {
   // 4. Meter Streets & Sub-districts
   if (index) {
     for (const [, entry] of index.streetBuckets) {
-      const hay = normalizeSearchText(`${entry.streetTc || ""} ${entry.street || ""}`);
+      const hay = entry._hay || (entry._hay = normalizeSearchText(`${entry.streetTc || ""} ${entry.street || ""}`));
       const sc = scoreFuzzyTarget(qNorm, qCompact, tokens, hay);
       if (sc >= 48) {
         candidates.push({
@@ -2590,7 +2607,7 @@ export function searchPlacesFuzzy(rawQuery, opts = {}) {
       }
     }
     for (const [, entry] of index.areaBuckets) {
-      const hay = normalizeSearchText(`${entry.areaTc || ""} ${entry.area || ""} ${entry.districtTc || ""}`);
+      const hay = entry._hay || (entry._hay = normalizeSearchText(`${entry.areaTc || ""} ${entry.area || ""} ${entry.districtTc || ""}`));
       const sc = scoreFuzzyTarget(qNorm, qCompact, tokens, hay);
       if (sc >= 50) {
         candidates.push({
@@ -2603,6 +2620,35 @@ export function searchPlacesFuzzy(rawQuery, opts = {}) {
           lat: entry.bay.lat,
           lng: entry.bay.lng,
           bay: entry.bay,
+        });
+      }
+    }
+  }
+
+  // 5. Full-HK Metered Streets Directory (1,001 streets across all 18 districts)
+  if (Array.isArray(hkStreets) && hkStreets.length > 0) {
+    for (let i = 0; i < hkStreets.length; i++) {
+      const row = hkStreets[i];
+      if (!row || row.length < 6) continue;
+      const tc = row[0] || "";
+      const en = row[1] || "";
+      const subTc = row[2] || "";
+      const subEn = row[3] || "";
+      const lat = row[4];
+      const lng = row[5];
+      const n = row[6] || 0;
+      const hay = row[7] || (row[7] = normalizeSearchText(`${tc} ${en} ${subTc}`));
+      const sc = scoreFuzzyTarget(qNorm, qCompact, tokens, hay);
+      if (sc >= 48) {
+        candidates.push({
+          type: "street",
+          score: sc + 2,
+          titleTc: tc || en,
+          titleEn: en || tc,
+          subTc: subTc ? `${subTc} · ${n} 個咪錶` : `${n} 個咪錶`,
+          subEn: subEn ? `${subEn} · ${n} meters` : `${n} meters`,
+          lat,
+          lng,
         });
       }
     }

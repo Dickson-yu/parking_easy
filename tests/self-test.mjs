@@ -1347,16 +1347,28 @@ await test("Smart Fuzzy Search finds landmarks, abbreviations, Simplified Chines
   const rTypo = searchPlacesFuzzy("sogoo", opts);
   assert.ok(rTypo.some((x) => x.titleEn.toLowerCase().includes("sogo")));
 
-  // Cantonese homophone / voice-input CJK typos
+  // Cantonese homophone / voice-input CJK typos & major non-metered streets (e.g. 教育路)
   const rLokFu = searchPlacesFuzzy("樂富國徑", opts);
   assert.ok(rLokFu.length > 0 && rLokFu[0].titleTc.includes("羅富國徑"), "樂富國徑 must fuzzy-match 羅富國徑");
   const rWongNai = searchPlacesFuzzy("黃泥湧道", opts);
   assert.ok(rWongNai.some((x) => x.titleTc.includes("黃泥涌道")), "黃泥湧道 must fuzzy-match 黃泥涌道");
 
+  const hkStreetsPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../data/hk-streets.json");
+  const hkStreets = JSON.parse(fs.readFileSync(hkStreetsPath, "utf8"));
+  assert.ok(Array.isArray(hkStreets) && hkStreets.length >= 900, "hk-streets.json should cover all HK metered streets");
+  const fullOpts = { ...opts, hkStreets };
+
+  const rKauYuk = searchPlacesFuzzy("教育路", fullOpts);
+  assert.ok(rKauYuk.length > 0 && rKauYuk[0].titleTc === "教育路", "教育路 must match immediately");
+  const rOnHong = searchPlacesFuzzy("安康路", fullOpts);
+  assert.ok(rOnHong.some((x) => x.titleTc === "安康路"), "安康路 (next to 教育路) must match via hk-streets.json");
+  const rLeungYip = searchPlacesFuzzy("良業街", fullOpts);
+  assert.ok(rLeungYip.some((x) => x.titleTc === "良業街"), "良業街 must match via hk-streets.json");
+
   const t0 = performance.now();
-  for (let i = 0; i < 50; i++) searchPlacesFuzzy("times sq", opts);
+  for (let i = 0; i < 50; i++) searchPlacesFuzzy("教育路", fullOpts);
   const avgMs = (performance.now() - t0) / 50;
-  assert.ok(avgMs < 2, `Fuzzy search too slow: ${avgMs.toFixed(2)}ms`);
+  assert.ok(avgMs < 5, `Full-HK fuzzy search too slow: ${avgMs.toFixed(2)}ms`);
 });
 
 await test("Cache-buster version consistency across index.html and js/app.js", () => {
