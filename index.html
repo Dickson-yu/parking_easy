@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-HK">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <meta name="description" content="Parking Easy — High-speed Hong Kong smart parking meter availability & wait-time monitor powered by DATA.GOV.HK." />
+  <meta name="description" content="泊車易 Parking Easy — 超高速香港智能咪錶空位及等位實時監察（DATA.GOV.HK 運輸署數據）。" />
   <meta name="theme-color" content="#FAF8F5" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%239E4756'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='%23fff' font-family='serif' font-weight='700' font-size='36'%3E%E6%98%93%3C/text%3E%3C/svg%3E" />
-  <title>Parking Easy — HK Smart Meter Monitor</title>
+  <title>泊車易 Parking Easy — 香港智能咪錶實時監察</title>
 
   <!-- Leaflet 1.9.4 with Subresource Integrity -->
   <link
@@ -21,11 +21,11 @@
     crossorigin=""
   ></script>
 
-  <link rel="stylesheet" href="./styles.css?v=20270102t" />
+  <link rel="stylesheet" href="./styles.css?v=20270102zh" />
 </head>
 <body>
   <div id="app">
-    <div id="map" role="application" aria-label="Parking Easy Hong Kong Smart Parking Meter Map"></div>
+    <div id="map" role="application" aria-label="泊車易香港智能咪錶地圖"></div>
 
     <!-- Top Floating Masthead & Filters -->
     <header class="top-bar">
@@ -34,18 +34,19 @@
           <div class="seal" aria-hidden="true">易</div>
           <div class="brand-text">
             <div class="brand-title">
-              <span>Parking Easy</span>
-              <span id="phBadge" class="ph-badge" title="Hong Kong General Holiday Schedule Active">HK PH</span>
+              <span id="brandTitleText" data-i18n="brandTitle">泊車易</span>
+              <span id="phBadge" class="ph-badge" data-i18n="phBadge" title="公眾假期收費時段生效">公眾假期</span>
             </div>
             <div class="brand-sub">
               <span id="statusDot" class="live-dot"></span>
-              <span id="statusLabel">Connecting live DATA.GOV.HK…</span>
+              <span id="statusLabel">正在連接 DATA.GOV.HK…</span>
               <span id="hktClock" class="hide-xs"></span>
             </div>
           </div>
         </div>
         <div class="top-actions">
-          <button id="refreshBtn" class="btn-pill mono refresh-pill" type="button" aria-label="Refresh Occupancy Now" title="Tap to refresh DATA.GOV.HK occupancy now">
+          <button id="langToggleBtn" class="btn-pill lang-pill" type="button" aria-label="Switch Language" title="切換語言 / Switch Language">EN</button>
+          <button id="refreshBtn" class="btn-pill mono refresh-pill" type="button" aria-label="立即更新車位狀態" title="點擊立即更新 DATA.GOV.HK 車位狀態">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="23 4 23 10 17 10"></polyline>
               <polyline points="1 20 1 14 7 14"></polyline>
@@ -53,7 +54,7 @@
             </svg>
             <span id="refreshTimeLabel">--:--</span>
           </button>
-          <button id="settingsBtn" class="icon-btn" type="button" aria-label="Driver Settings" title="Driver Settings">
+          <button id="settingsBtn" class="icon-btn" type="button" aria-label="駕駛者設定" title="駕駛者設定">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="3"></circle>
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
@@ -63,77 +64,75 @@
       </div>
 
       <!-- Horizontal Filter Pills -->
-      <div class="filter-strip" role="toolbar" aria-label="Parking Meter Filters">
+      <div class="filter-strip" role="toolbar" aria-label="咪錶篩選">
         <form id="baySearchForm" class="bay-search-form" autocomplete="off">
-          <input id="baySearchInput" class="bay-search-input" type="text" placeholder="Bay / Street" aria-label="Search Parking Bay, Pole ID, or Street Name" />
-          <button class="bay-search-go" type="submit">Go</button>
+          <input id="baySearchInput" class="bay-search-input" type="text" placeholder="錶位 / 街道" aria-label="搜尋錶位編號、燈柱或街名" />
+          <button id="baySearchGoBtn" class="bay-search-go" type="submit" data-i18n="searchGo">搜尋</button>
         </form>
 
-        <button id="jumpHvBtn" class="chip" type="button" title="Jump to Happy Valley / Causeway Bay">Happy Valley</button>
-        <button id="jump568Btn" class="chip" type="button" title="Jump to Pole 568 (Northcote Close / Sassoon Rd)">568A/B</button>
-        <button id="bestNearbyBtn" class="chip best-nearby-chip" type="button" title="Find best genuine Free or Due Soon bay nearby">★ Best Nearby</button>
+        <button id="jumpHvBtn" class="chip" type="button" data-i18n="jumpHv" title="跳至跑馬地／銅鑼灣">跑馬地</button>
+        <button id="jump568Btn" class="chip" type="button" title="跳至 568 號柱（羅富國徑／沙宣道）">568A/B</button>
+        <button id="bestNearbyBtn" class="chip best-nearby-chip" type="button" data-i18n="bestNearby" title="尋找附近最佳空位或快到期錶位">★ 附近最佳</button>
 
-        <select id="vehicleSelect" class="chip-select" aria-label="Vehicle Type">
-          <option value="A" selected>Private Car</option>
-          <option value="G">Goods Vehicle</option>
-          <option value="C">Coach</option>
-          <option value="ALL">All Vehicles</option>
+        <select id="vehicleSelect" class="chip-select" aria-label="車種">
+          <option value="A" selected data-i18n="vtA">私家車</option>
+          <option value="G" data-i18n="vtG">貨車</option>
+          <option value="C" data-i18n="vtC">旅遊巴</option>
+          <option value="ALL" data-i18n="vtAll">全部車種</option>
         </select>
 
-        <button class="chip lpp-chip active" data-lpp="ALL" type="button">All</button>
-        <button class="chip lpp-chip" data-lpp="120" type="button">2h</button>
-        <button class="chip lpp-chip" data-lpp="60" type="button">1h</button>
-        <button class="chip lpp-chip" data-lpp="30" type="button">30m</button>
+        <button class="chip lpp-chip active" data-lpp="ALL" type="button" data-i18n="lppAll">全部</button>
+        <button class="chip lpp-chip" data-lpp="120" type="button" data-i18n="lpp120">2小時</button>
+        <button class="chip lpp-chip" data-lpp="60" type="button" data-i18n="lpp60">1小時</button>
+        <button class="chip lpp-chip" data-lpp="30" type="button" data-i18n="lpp30">30分</button>
 
         <button id="freePrimeBtn" class="chip prime-toggle" type="button">
-          <span class="dot free"></span>Free + Due Soon
+          <span class="dot free"></span><span data-i18n="freeDueOnly">只看空位 + 快到期</span>
         </button>
       </div>
     </header>
 
     <!-- Map Utility Stack (GPS Locate Me + Zoom Out/In) -->
     <div class="map-fab-stack">
-      <button id="locateBtn" class="fab" type="button" aria-label="Locate Me" title="GPS Locate Me">
+      <button id="locateBtn" class="fab" type="button" aria-label="GPS 定位" title="GPS 定位">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="3"></circle>
           <path d="M12 2v3m0 14v3M2 12h3m14 0h3"></path>
           <circle cx="12" cy="12" r="7"></circle>
         </svg>
       </button>
-      <button id="zoomInBtn" class="fab" type="button" aria-label="Zoom In" title="Zoom In">+</button>
-      <button id="zoomOutBtn" class="fab" type="button" aria-label="Zoom Out" title="Zoom Out (Street / District Summary)">−</button>
+      <button id="zoomInBtn" class="fab" type="button" aria-label="放大地圖" title="放大">+</button>
+      <button id="zoomOutBtn" class="fab" type="button" aria-label="縮小地圖" title="縮小（街道／分區總覽）">−</button>
     </div>
 
     <!-- Bottom Tunable Wait-Time Dock -->
-    <section class="bottom-dock" aria-label="Due Soon Window and Summary">
+    <section class="bottom-dock" aria-label="快到期提示範圍及統計">
       <div class="dock-summary">
         <div class="kpi-row">
-          <span class="kpi"><span class="dot free"></span><strong id="cntFree">0</strong> Free</span>
-          <span class="kpi"><span class="dot prime"></span><strong id="cntPrime">0</strong> Due Soon</span>
-          <span class="kpi"><span class="dot fresh"></span><strong id="cntFresh">0</strong> Parked</span>
-          <span class="kpi"><span class="dot topup"></span><strong id="cntTopup">0</strong> Long Stay</span>
-          <span id="kpiSuspect" class="kpi kpi-suspect" hidden><span class="dot suspect"></span><strong id="cntSuspect">0</strong> Check</span>
+          <span class="kpi"><span class="dot free"></span><strong id="cntFree">0</strong> <span data-i18n="kpiFree">空位</span></span>
+          <span class="kpi"><span class="dot prime"></span><strong id="cntPrime">0</strong> <span data-i18n="kpiPrime">快到期</span></span>
+          <span class="kpi"><span class="dot fresh"></span><strong id="cntFresh">0</strong> <span data-i18n="kpiFresh">已泊</span></span>
+          <span class="kpi"><span class="dot topup"></span><strong id="cntTopup">0</strong> <span data-i18n="kpiTopup">長泊</span></span>
+          <span id="kpiSuspect" class="kpi kpi-suspect" hidden><span class="dot suspect"></span><strong id="cntSuspect">0</strong> <span data-i18n="kpiSuspect">疑誤</span></span>
         </div>
-        <span id="zoomModeHint" class="view-hint">Bay View · Z17</span>
+        <span id="zoomModeHint" class="view-hint">錶位圖 · Z17</span>
       </div>
 
       <div class="slider-block">
         <div class="slider-header">
-          <span class="slider-label">
-            Due Soon Window
-          </span>
-          <span id="waitReadout" class="slider-badge">≤ 20m before limit</span>
+          <span class="slider-label" data-i18n="sliderLabel">快到期提示範圍</span>
+          <span id="waitReadout" class="slider-badge">限時前 ≤ 20 分鐘</span>
         </div>
-        <input id="waitSlider" class="wait-slider" type="range" min="5" max="60" step="5" value="20" aria-label="Due Soon window in minutes before meter limit" />
+        <input id="waitSlider" class="wait-slider" type="range" min="5" max="60" step="5" value="20" aria-label="快到期提示分鐘數" />
         <div class="slider-scale">
-          <span>5m</span>
-          <span>20m (default)</span>
-          <span>40m</span>
-          <span>60m</span>
+          <span data-i18n="scale5">5分</span>
+          <span data-i18n="scale20">20分（預設）</span>
+          <span data-i18n="scale40">40分</span>
+          <span data-i18n="scale60">60分</span>
         </div>
       </div>
 
-      <div id="lastUpdateMeta" class="dock-updated">Last updated: —</div>
+      <div id="lastUpdateMeta" class="dock-updated">最後更新：—</div>
     </section>
 
     <!-- Backdrop for Detail Sheet -->
@@ -143,73 +142,73 @@
     <aside id="detailSheet" class="detail-sheet" aria-hidden="true">
       <div class="sheet-top">
         <div>
-          <div id="sheetStatusTag" class="status-tag free">FREE</div>
-          <h2 id="sheetTitle" class="sheet-title">WONG NAI CHUNG ROAD</h2>
-          <div id="sheetSub" class="sheet-sub">黃泥涌道 · Bay 2729A</div>
+          <div id="sheetStatusTag" class="status-tag free">空位</div>
+          <h2 id="sheetTitle" class="sheet-title">黃泥涌道</h2>
+          <div id="sheetSub" class="sheet-sub">Wong Nai Chung Road · 錶位 2729A</div>
         </div>
-        <button id="closeSheetBtn" class="icon-btn" type="button" aria-label="Close">✕</button>
+        <button id="closeSheetBtn" class="icon-btn" type="button" aria-label="關閉">✕</button>
       </div>
 
       <div id="sheetAccuracyNote" class="accuracy-note" hidden></div>
 
       <div class="detail-grid">
         <div class="detail-cell">
-          <div class="lbl">Arrival (HKT)</div>
+          <div class="lbl" data-i18n="lblArrival">到達時間 (HKT)</div>
           <div id="sheetArrival" class="val">—</div>
         </div>
         <div class="detail-cell">
-          <div class="lbl">Elapsed</div>
+          <div class="lbl" data-i18n="lblElapsed">已停時間</div>
           <div id="sheetElapsed" class="val">—</div>
         </div>
         <div class="detail-cell">
-          <div class="lbl">Meter Limit &amp; Rate</div>
+          <div class="lbl" data-i18n="lblRate">時限及收費</div>
           <div id="sheetRate" class="val">—</div>
         </div>
         <div class="detail-cell">
-          <div class="lbl">Operating Hours</div>
+          <div class="lbl" data-i18n="lblHours">收費時段</div>
           <div id="sheetHours" class="val sans">—</div>
         </div>
       </div>
 
       <section id="sheetStatsCard" class="sheet-card" hidden>
         <div class="sheet-card-head">
-          <span>Historical Turnover</span>
+          <span data-i18n="statsTitle">歷史轉手率</span>
           <span id="sheetStatsBadge" class="turn-badge unknown">—</span>
         </div>
         <div class="stats-metrics">
           <div class="stat-pill">
-            <div class="stat-k">30D</div>
+            <div class="stat-k" data-i18n="statK30">30日</div>
             <div id="stat1M" class="stat-v">—</div>
-            <div id="stat1MSub" class="stat-sub">turnover</div>
+            <div id="stat1MSub" class="stat-sub">轉手率</div>
           </div>
           <div class="stat-pill">
-            <div class="stat-k">60D</div>
+            <div class="stat-k" data-i18n="statK60">60日</div>
             <div id="stat60D" class="stat-v">—</div>
-            <div class="stat-sub">turnover</div>
+            <div id="stat60DSub" class="stat-sub" data-i18n="statTurnover">轉手率</div>
           </div>
           <div class="stat-pill">
-            <div class="stat-k">1Y</div>
+            <div class="stat-k" data-i18n="statK1Y">1年</div>
             <div id="stat1Y" class="stat-v">—</div>
-            <div id="stat1YSub" class="stat-sub">turnover</div>
+            <div id="stat1YSub" class="stat-sub">轉手率</div>
           </div>
         </div>
         <div id="sheetStatsDesc" class="stats-desc"></div>
-        <div id="sheetDowChart" class="dow-chart" aria-label="7-Day Turnover Likelihood"></div>
+        <div id="sheetDowChart" class="dow-chart" aria-label="每星期七日轉手率"></div>
       </section>
 
       <section id="sheetRedirectCard" class="sheet-card redirect-card" hidden>
         <div class="sheet-card-head">
-          <span id="sheetRedirectTitle">Better Spot Nearby</span>
-          <span class="card-sub">within 500m</span>
+          <span id="sheetRedirectTitle">附近更好選擇</span>
+          <span class="card-sub" data-i18n="within500m">500米內</span>
         </div>
         <div id="sheetRedirectList" class="redirect-list"></div>
       </section>
 
-      <div id="sheetLastUpdated" class="sheet-updated">Last updated: —</div>
+      <div id="sheetLastUpdated" class="sheet-updated">最後更新：—</div>
 
       <div class="sheet-actions">
-        <a id="sheetNavLink" class="btn-primary" href="https://www.google.com/maps" target="_blank" rel="noopener noreferrer">
-          Navigate in Google Maps
+        <a id="sheetNavLink" class="btn-primary" href="https://www.google.com/maps" target="_blank" rel="noopener noreferrer" data-i18n="navGmaps">
+          Google Maps 導航
         </a>
       </div>
     </aside>
@@ -217,82 +216,90 @@
     <!-- Driver Settings Modal -->
     <div id="settingsModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modalHeading">
       <div class="settings-header">
-        <h3 id="modalHeading">Driver Settings</h3>
-        <button id="closeSettingsBtn" class="icon-btn" type="button" aria-label="Close Settings">✕</button>
+        <h3 id="modalHeading" data-i18n="settingsTitle">駕駛者設定</h3>
+        <button id="closeSettingsBtn" class="icon-btn" type="button" aria-label="關閉設定">✕</button>
       </div>
 
       <div class="settings-list">
         <div class="settings-row">
-          <label for="prefDisplayMode">Bay Pill Format</label>
+          <label for="prefLang" data-i18n="lblLang">介面語言</label>
+          <select id="prefLang" class="settings-select">
+            <option value="zh">繁體中文（香港）</option>
+            <option value="en">English</option>
+          </select>
+        </div>
+
+        <div class="settings-row">
+          <label for="prefDisplayMode" data-i18n="lblDisplayMode">錶位標籤顯示</label>
           <select id="prefDisplayMode" class="settings-select">
-            <option value="both">Parked + Elapsed (Default)</option>
-            <option value="time">Arrival Time (HH:MM)</option>
-            <option value="elapsed">Elapsed Duration (1h 45m)</option>
+            <option value="both" data-i18n="optBoth">到達時間 + 已停時間（預設）</option>
+            <option value="time" data-i18n="optTime">只顯示到達時間 (HH:MM)</option>
+            <option value="elapsed" data-i18n="optElapsed">只顯示已停時間</option>
           </select>
         </div>
 
         <div class="settings-row">
-          <label for="prefRefreshSec">Auto-Refresh</label>
+          <label for="prefRefreshSec" data-i18n="lblRefreshSec">自動更新頻率</label>
           <select id="prefRefreshSec" class="settings-select">
-            <option value="30">Every 30s</option>
-            <option value="60">Every 60s (Default)</option>
-            <option value="120">Every 2 min</option>
-            <option value="0">Manual Only</option>
+            <option value="30" data-i18n="optRef30">每 30 秒</option>
+            <option value="60" data-i18n="optRef60">每 60 秒（預設）</option>
+            <option value="120" data-i18n="optRef120">每 2 分鐘</option>
+            <option value="0" data-i18n="optRef0">手動更新</option>
           </select>
         </div>
 
         <div class="settings-row">
-          <label for="prefTopupGrace">Long Stay Threshold</label>
+          <label for="prefTopupGrace" data-i18n="lblTopupGrace">長泊判定寬限</label>
           <select id="prefTopupGrace" class="settings-select">
-            <option value="10">10m past limit</option>
-            <option value="20">20m past limit (Default)</option>
-            <option value="30">30m past limit</option>
+            <option value="10" data-i18n="optGrace10">超限時 10 分鐘</option>
+            <option value="20" data-i18n="optGrace20">超限時 20 分鐘（預設）</option>
+            <option value="30" data-i18n="optGrace30">超限時 30 分鐘</option>
           </select>
         </div>
 
         <div class="settings-row">
-          <label for="prefStartArea">Startup Area</label>
+          <label for="prefStartArea" data-i18n="lblStartArea">啟動位置</label>
           <select id="prefStartArea" class="settings-select">
-            <option value="last">Remember Last Map View</option>
-            <option value="hv">Happy Valley / CWB</option>
-            <option value="568">Pole 568 (Pokfulam)</option>
-            <option value="gps">My GPS Location</option>
+            <option value="last" data-i18n="optAreaLast">記住上次地圖位置</option>
+            <option value="hv" data-i18n="optAreaHv">跑馬地／銅鑼灣</option>
+            <option value="568" data-i18n="optArea568">568 號柱（薄扶林）</option>
+            <option value="gps" data-i18n="optAreaGps">我的 GPS 位置</option>
           </select>
         </div>
 
         <label class="settings-check-row" for="prefHideTopup">
-          <span>Hide Long Stay / Overnight Bays</span>
+          <span data-i18n="lblHideTopup">隱藏長泊／過夜車位</span>
           <input id="prefHideTopup" type="checkbox" />
         </label>
       </div>
 
-      <div class="diag-box" aria-label="Connection Diagnostics">
+      <div class="diag-box" aria-label="連線狀態診斷">
         <div class="diag-row">
-          <span>Data Source</span>
-          <strong id="diagSource">Connecting…</strong>
+          <span data-i18n="diagSourceLbl">數據來源</span>
+          <strong id="diagSource">連接中…</strong>
         </div>
         <div class="diag-row">
-          <span>Indexed Bays</span>
+          <span data-i18n="diagBaysLbl">已索引錶位</span>
           <strong id="diagBays">0</strong>
         </div>
         <div class="diag-row">
-          <span>TD Feed Time</span>
+          <span data-i18n="diagFeedLbl">運輸署更新時間</span>
           <strong id="diagFeedTime">—</strong>
         </div>
         <div class="diag-row">
-          <span>Turnover Stats</span>
-          <strong id="diagStats">Loading…</strong>
+          <span data-i18n="diagStatsLbl">歷史轉手數據</span>
+          <strong id="diagStats">載入中…</strong>
         </div>
       </div>
 
-      <button id="clearCacheBtn" class="btn-secondary" type="button">
-        Clear Cache &amp; Reconnect
+      <button id="clearCacheBtn" class="btn-secondary" type="button" data-i18n="clearCache">
+        清除快取並重新連接
       </button>
     </div>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </div>
 
-  <script type="module" src="./js/app.js?v=20270102t"></script>
+  <script type="module" src="./js/app.js?v=20270102zh"></script>
 </body>
 </html>

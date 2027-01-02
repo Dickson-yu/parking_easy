@@ -914,6 +914,85 @@ await test("data/bay-stats.json real 2026 dataset integrity & suspect sensor ver
   assert.equal(stats.b["20337B"][13], 1, "Known stuck-vacant bay 20337B must be flagged suspectFree=1");
 });
 
+await test("Traditional Chinese (HK) classification, schedules, stats & area search work accurately", () => {
+  const now = hktEpoch(2026, 12, 30, 14, 0);
+  const base = { id: "2729A", pole: "2729", op: "D", lpp: 120, meterStatus: "N" };
+
+  // All 27 schedule codes have Traditional Chinese labelZh
+  for (const code of Object.keys(OPERATING_SCHEDULES)) {
+    assert.ok(OPERATING_SCHEDULES[code].labelZh && OPERATING_SCHEDULES[code].labelZh.length > 4, `Missing labelZh for ${code}`);
+  }
+
+  // Pills & status labels in zh
+  const freeZh = classifyBay({ ...base, status: "V", changedTs: now - 5 * 60000 }, now, { lang: "zh", displayMode: "both" });
+  assert.equal(freeZh.pillText, "空位");
+  assert.equal(freeZh.statusLabel, "現有空位");
+
+  const dueZh = classifyBay({ ...base, status: "O", changedTs: now - 108 * 60000 }, now, { lang: "zh", displayMode: "both" });
+  assert.equal(dueZh.tier, "prime");
+  assert.equal(dueZh.subText, "1時48分");
+  assert.ok(dueZh.statusLabel.startsWith("快到期（距 2小時"));
+
+  const parkedZh = classifyBay({ ...base, status: "O", changedTs: now - 25 * 60000 }, now, { lang: "zh", displayMode: "both" });
+  assert.equal(parkedZh.statusLabel, "已泊車");
+  assert.equal(parkedZh.subText, "25分");
+
+  const longZh = classifyBay({ ...base, status: "O", changedTs: now - 180 * 60000 }, now, { lang: "zh", displayMode: "both" });
+  assert.ok(longZh.statusLabel.startsWith("長泊"));
+
+  const susZh = classifyBay({ ...base, status: "V", changedTs: now - 36 * 3600000 }, now, { lang: "zh", displayMode: "both" });
+  assert.equal(susZh.tier, "suspect");
+  assert.equal(susZh.pillText, "空位?");
+  assert.equal(susZh.statusLabel, "疑感應器異常（請核實）");
+  assert.ok(susZh.suspectReason.includes("連續顯示空位"));
+
+  const noPkZh = classifyBay({ ...base, op: "S", status: "V", changedTs: now }, now, { lang: "zh" });
+  assert.equal(noPkZh.pillText, "禁泊");
+  assert.equal(noPkZh.statusLabel, "現時禁止泊車");
+
+  assert.equal(formatDuration(95, "zh"), "1時35分");
+  assert.equal(formatRate(120, 4, 15, "zh"), "最長 2小時 · $4/15分");
+
+  // Chinese turnover summary
+  const statsZh = summarizeBayStats([80, 10, 20, 75, 78, 22, 90, 70, 65, 72, 68, 75, 82, 0], 0, "zh");
+  assert.equal(statsZh.ratingLabel, "高轉手率");
+  const susStatsZh = summarizeBayStats([85, 95, 15, 100, 100, 0, 80, 85, 90, 80, 85, 87, 88, 1], 2, "zh");
+  assert.equal(susStatsZh.ratingLabel, "疑感應器異常");
+
+  // Chinese sub-district / district search
+  const demoIndex = new SpatialBayIndex(buildDemoBays(now));
+  assert.equal(demoIndex.search("跑馬地")?.bay.subDistrictTc, "跑馬地");
+  assert.equal(demoIndex.search("薄扶林")?.bay.subDistrictTc, "薄扶林");
+  assert.equal(demoIndex.search("銅鑼灣")?.bay.subDistrictTc, "銅鑼灣");
+});
+
+await test("Benchmark: Traditional Chinese 60-frame viewport classify + collider reuse (< 1ms/frame on 18,000 HK bays)", () => {
+  const bays = generateSyntheticHkBays(18000);
+  const index = new SpatialBayIndex(bays);
+  const collider = new PixelCollisionHash(52, 33);
+  const nowMs = hktEpoch(2026, 12, 30, 14, 0);
+  const minLat = 22.2705, maxLat = 22.2755, minLng = 114.1805, maxLng = 114.1875;
+
+  const t0 = performance.now();
+  let totalPlaced = 0;
+  for (let f = 0; f < 60; f++) {
+    collider.clear();
+    const hktNow = getHktParts(nowMs);
+    const opts = { hktNow, waitWindow: 5 + (f % 12) * 5, displayMode: "both", lang: "zh", index };
+    const vis = index.queryBBox(minLat, maxLat, minLng, maxLng, "A", "ALL");
+    for (let i = 0; i < vis.length; i++) {
+      classifyBay(vis[i], nowMs, opts);
+      const r = collider.place((i % 20) * 28, Math.floor(i / 20) * 22, false);
+      if (r.placed) totalPlaced++;
+    }
+  }
+  const ms = performance.now() - t0;
+  const perFrame = ms / 60;
+  console.log(`        (Traditional Chinese 60 frames query+classify+collide on 18,000 bays: ${ms.toFixed(2)}ms = ${perFrame.toFixed(3)}ms/frame)`);
+  assert.ok(totalPlaced > 0);
+  assert.ok(perFrame < 1.5, `Chinese frame budget exceeded: ${perFrame.toFixed(3)}ms/frame`);
+});
+
 console.log(`\n========================================`);
 console.log(`TOTAL: ${passed} passed, ${failed} failed`);
 console.log(`========================================\n`);

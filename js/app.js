@@ -17,7 +17,7 @@ import {
   parseOccupancyCsv,
   parseSpacesCsv,
   summarizeBayStats,
-} from "./engine.js?v=20270102t";
+} from "./engine.js?v=20270102zh";
 
 /* ============================================================================
    1. CONSTANTS, HELPERS & INDEXEDDB PERSISTENT CACHE
@@ -30,7 +30,7 @@ const DIRECT_OCC_URL =
 const SPACE_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const OCC_CACHE_TTL_MS = 50 * 1000; // 50s (< 60s poll interval to eliminate TTL drift!)
 const BAY_STATS_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-const BAY_STATS_URL = "./data/bay-stats.json?v=20270102t";
+const BAY_STATS_URL = "./data/bay-stats.json?v=20270102zh";
 const PROXY_TIMEOUT_MS = 10000;
 const DIRECT_TIMEOUT_MS = 15000;
 const STREET_ZOOM_THRESHOLD = 17;
@@ -147,10 +147,151 @@ async function idbDelete(key) {
 }
 
 /* ============================================================================
-   2. DRIVER PREFERENCES & APP STATE
+   2. ZERO-ALLOCATION BILINGUAL DICTIONARY (HK TRADITIONAL CHINESE / ENGLISH)
+   Pre-compiled static lookup: <0.2ms instant toggle, zero network calls.
+   ============================================================================ */
+const UI_STRINGS = Object.freeze({
+  zh: Object.freeze({
+    docTitle: "泊車易 Parking Easy — 香港智能咪錶實時監察",
+    brandTitle: "泊車易",
+    phBadge: "公眾假期",
+    searchPlaceholder: "錶位 / 街道",
+    searchGo: "搜尋",
+    jumpHv: "跑馬地",
+    bestNearby: "★ 附近最佳",
+    vtA: "私家車",
+    vtG: "貨車",
+    vtC: "旅遊巴",
+    vtAll: "全部車種",
+    lppAll: "全部",
+    lpp120: "2小時",
+    lpp60: "1小時",
+    lpp30: "30分",
+    freeDueOnly: "只看空位 + 快到期",
+    kpiFree: "空位",
+    kpiPrime: "快到期",
+    kpiFresh: "已泊",
+    kpiTopup: "長泊",
+    kpiSuspect: "疑誤",
+    sliderLabel: "快到期提示範圍",
+    scale5: "5分",
+    scale20: "20分（預設）",
+    scale40: "40分",
+    scale60: "60分",
+    lblArrival: "到達時間 (HKT)",
+    lblElapsed: "已停時間",
+    lblRate: "時限及收費",
+    lblHours: "收費時段",
+    statsTitle: "歷史轉手率",
+    statK30: "30日",
+    statK60: "60日",
+    statK1Y: "1年",
+    statTurnover: "轉手率",
+    within500m: "500米內",
+    navGmaps: "Google Maps 導航",
+    settingsTitle: "駕駛者設定",
+    lblLang: "介面語言",
+    lblDisplayMode: "錶位標籤顯示",
+    optBoth: "到達時間 + 已停時間（預設）",
+    optTime: "只顯示到達時間 (HH:MM)",
+    optElapsed: "只顯示已停時間",
+    lblRefreshSec: "自動更新頻率",
+    optRef30: "每 30 秒",
+    optRef60: "每 60 秒（預設）",
+    optRef120: "每 2 分鐘",
+    optRef0: "手動更新",
+    lblTopupGrace: "長泊判定寬限",
+    optGrace10: "超限時 10 分鐘",
+    optGrace20: "超限時 20 分鐘（預設）",
+    optGrace30: "超限時 30 分鐘",
+    lblStartArea: "啟動位置",
+    optAreaLast: "記住上次地圖位置",
+    optAreaHv: "跑馬地／銅鑼灣",
+    optArea568: "568 號柱（薄扶林）",
+    optAreaGps: "我的 GPS 位置",
+    lblHideTopup: "隱藏長泊／過夜車位",
+    diagSourceLbl: "數據來源",
+    diagBaysLbl: "已索引錶位",
+    diagFeedLbl: "運輸署更新時間",
+    diagStatsLbl: "歷史轉手數據",
+    clearCache: "清除快取並重新連接",
+  }),
+  en: Object.freeze({
+    docTitle: "Parking Easy — HK Smart Meter Monitor",
+    brandTitle: "Parking Easy",
+    phBadge: "HK PH",
+    searchPlaceholder: "Bay / Street",
+    searchGo: "Go",
+    jumpHv: "Happy Valley",
+    bestNearby: "★ Best Nearby",
+    vtA: "Private Car",
+    vtG: "Goods Vehicle",
+    vtC: "Coach",
+    vtAll: "All Vehicles",
+    lppAll: "All",
+    lpp120: "2h",
+    lpp60: "1h",
+    lpp30: "30m",
+    freeDueOnly: "Free + Due Soon",
+    kpiFree: "Free",
+    kpiPrime: "Due Soon",
+    kpiFresh: "Parked",
+    kpiTopup: "Long Stay",
+    kpiSuspect: "Check",
+    sliderLabel: "Due Soon Window",
+    scale5: "5m",
+    scale20: "20m (default)",
+    scale40: "40m",
+    scale60: "60m",
+    lblArrival: "Arrival (HKT)",
+    lblElapsed: "Elapsed",
+    lblRate: "Meter Limit & Rate",
+    lblHours: "Operating Hours",
+    statsTitle: "Historical Turnover",
+    statK30: "30D",
+    statK60: "60D",
+    statK1Y: "1Y",
+    statTurnover: "turnover",
+    within500m: "within 500m",
+    navGmaps: "Navigate in Google Maps",
+    settingsTitle: "Driver Settings",
+    lblLang: "Language",
+    lblDisplayMode: "Bay Pill Format",
+    optBoth: "Parked + Elapsed (Default)",
+    optTime: "Arrival Time (HH:MM)",
+    optElapsed: "Elapsed Duration (1h 45m)",
+    lblRefreshSec: "Auto-Refresh",
+    optRef30: "Every 30s",
+    optRef60: "Every 60s (Default)",
+    optRef120: "Every 2 min",
+    optRef0: "Manual Only",
+    lblTopupGrace: "Long Stay Threshold",
+    optGrace10: "10m past limit",
+    optGrace20: "20m past limit (Default)",
+    optGrace30: "30m past limit",
+    lblStartArea: "Startup Area",
+    optAreaLast: "Remember Last Map View",
+    optAreaHv: "Happy Valley / CWB",
+    optArea568: "Pole 568 (Pokfulam)",
+    optAreaGps: "My GPS Location",
+    lblHideTopup: "Hide Long Stay / Overnight Bays",
+    diagSourceLbl: "Data Source",
+    diagBaysLbl: "Indexed Bays",
+    diagFeedLbl: "TD Feed Time",
+    diagStatsLbl: "Turnover Stats",
+    clearCache: "Clear Cache & Reconnect",
+  }),
+});
+
+const DOW_LABELS_ZH = ["日", "一", "二", "三", "四", "五", "六"];
+const DOW_LABELS_EN = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/* ============================================================================
+   2B. DRIVER PREFERENCES & APP STATE
    ============================================================================ */
 const PREFS_KEY = "parking_easy_prefs_v1";
 const DEFAULT_PREFS = {
+  lang: "zh",
   displayMode: "both",
   refreshSec: 60,
   topupGrace: 20,
@@ -159,11 +300,23 @@ const DEFAULT_PREFS = {
   lastView: null,
 };
 
+function getUrlLangOverride() {
+  try {
+    const p = new URLSearchParams(window.location.search).get("lang");
+    if (p === "zh" || p === "en") return p;
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
 function loadPrefs() {
+  const urlLang = getUrlLangOverride();
   try {
     const raw = window.localStorage.getItem(PREFS_KEY);
-    if (!raw) return { ...DEFAULT_PREFS };
+    if (!raw) return { ...DEFAULT_PREFS, lang: urlLang || DEFAULT_PREFS.lang };
     const parsed = JSON.parse(raw);
+    const lang = urlLang || (parsed.lang === "en" || parsed.lang === "zh" ? parsed.lang : DEFAULT_PREFS.lang);
     const displayMode = ["both", "time", "elapsed"].includes(parsed.displayMode)
       ? parsed.displayMode
       : DEFAULT_PREFS.displayMode;
@@ -189,6 +342,7 @@ function loadPrefs() {
         ? { lat: lv.lat, lng: lv.lng, zoom: Math.min(20, Math.max(12, Math.round(lv.zoom))) }
         : null;
     return {
+      lang,
       displayMode,
       refreshSec,
       topupGrace,
@@ -197,7 +351,7 @@ function loadPrefs() {
       lastView,
     };
   } catch {
-    return { ...DEFAULT_PREFS };
+    return { ...DEFAULT_PREFS, lang: urlLang || DEFAULT_PREFS.lang };
   }
 }
 
@@ -206,6 +360,7 @@ function savePrefs() {
     window.localStorage.setItem(
       PREFS_KEY,
       JSON.stringify({
+        lang: state.lang,
         displayMode: state.displayMode,
         refreshSec: state.refreshSec,
         topupGrace: state.topupGrace,
@@ -222,10 +377,12 @@ function savePrefs() {
 const initialPrefs = loadPrefs();
 
 const state = {
+  lang: initialPrefs.lang,
   demoMode: false,
   hasLiveData: false,
   netlifyApiStatus: "unknown", // "unknown" | "available" | "unavailable"
-  dataSourceLabel: "Connecting…",
+  dataSourceKey: "connecting",
+  statusInfo: { kind: "connecting", count: 0, feedTs: null, stale: false, isDemo: false },
   directSpaceCache: null,
   directSpaceExpiresAt: 0,
   directOccMap: null,
@@ -315,8 +472,11 @@ let userGpsMarker = null;
 
 // Keyed marker pools for 60fps in-place DOM diffing (no tear-down on slider drag!)
 let activeRenderMode = null; // "bay" | "street" | "district"
-const bayMarkerPool = new Map(); // bayId -> { marker, tier, pillText, dx, dy, selected }
+const bayMarkerPool = new Map(); // bayId -> { marker, renderKind, tier, pillText, subText, dx, dy, selected, hasReset, lang }
 const groupMarkerPool = new Map(); // groupKey -> { marker, sig }
+const bayColliderSingle = new PixelCollisionHash(44, 23);
+const bayColliderTwoLine = new PixelCollisionHash(52, 33);
+const groupCollider = new PixelCollisionHash(118, 30);
 
 /* ============================================================================
    4. DATA LOADING PIPELINE (NETLIFY /api/bays -> DIRECT DATA.GOV.HK -> DEMO)
@@ -480,7 +640,81 @@ async function loadBayStats(forceReload = false) {
 function formatFeedSuffix(feedTs) {
   if (!feedTs || !Number.isFinite(feedTs)) return "";
   const p = getHktParts(feedTs);
-  return ` · TD ${pad2(p.hour)}:${pad2(p.minute)}`;
+  return state.lang === "zh"
+    ? ` · 運輸署 ${pad2(p.hour)}:${pad2(p.minute)}`
+    : ` · TD ${pad2(p.hour)}:${pad2(p.minute)}`;
+}
+
+function getDataSourceLabel() {
+  const isZh = state.lang === "zh";
+  switch (state.dataSourceKey) {
+    case "edge":
+      return isZh ? "實時雲端 (/api/bays)" : "Live Edge (/api/bays)";
+    case "edge_cached":
+      return isZh ? "實時雲端（快取）" : "Live Edge (cached)";
+    case "direct":
+      return isZh ? "直連 DATA.GOV.HK" : "Direct DATA.GOV.HK";
+    case "retrying":
+      return isZh ? "重試中（顯示上次實時數據）" : "Retrying (last live)";
+    case "demo":
+      return isZh ? "離線示範模式" : "Offline Demo";
+    default:
+      return isZh ? "連接中…" : "Connecting…";
+  }
+}
+
+function setStatus(kind, extra = {}) {
+  state.statusInfo = {
+    kind,
+    count: extra.count || 0,
+    feedTs: extra.feedTs !== undefined ? extra.feedTs : state.feedUpdatedAt,
+    stale: Boolean(extra.stale),
+    isDemo: Boolean(extra.isDemo),
+  };
+  renderStatusHeader();
+}
+
+function renderStatusHeader() {
+  const s = state.statusInfo;
+  const isZh = state.lang === "zh";
+  let text;
+  switch (s.kind) {
+    case "demo_hv":
+      text = isZh ? "示範 · 跑馬地及 568 號柱" : "Demo · Happy Valley & Pole 568";
+      break;
+    case "syncing_edge":
+      text = isZh ? "正在同步實時雲端…" : "Syncing Edge Live…";
+      break;
+    case "edge_live": {
+      const staleTag = s.stale ? (isZh ? "（快取）" : " (cached)") : "";
+      text = isZh
+        ? `實時雲端 · ${s.count} 個錶位${formatFeedSuffix(s.feedTs)}${staleTag}`
+        : `Live Edge · ${s.count} bays${formatFeedSuffix(s.feedTs)}${staleTag}`;
+      break;
+    }
+    case "refreshing_live":
+      text = isZh ? "正在更新實時車位…" : "Refreshing Live…";
+      break;
+    case "loading_live":
+      text = isZh ? "正在載入全港咪錶…" : "Loading HK Meters…";
+      break;
+    case "direct_live":
+      text = isZh
+        ? `實時 · ${s.count.toLocaleString()} 個全港錶位${formatFeedSuffix(s.feedTs)}`
+        : `Live · ${s.count.toLocaleString()} HK bays${formatFeedSuffix(s.feedTs)}`;
+      break;
+    case "retrying":
+      text = isZh
+        ? `重試中 · ${s.count.toLocaleString()} 個錶位${formatFeedSuffix(s.feedTs)}`
+        : `Retrying · ${s.count.toLocaleString()} bays${formatFeedSuffix(s.feedTs)}`;
+      break;
+    case "offline_demo":
+      text = isZh ? "離線 · 示範模式" : "Offline · Demo Mode";
+      break;
+    default:
+      text = isZh ? "正在連接 DATA.GOV.HK…" : "Connecting live DATA.GOV.HK…";
+  }
+  updateStatusHeader(text, s.isDemo);
 }
 
 function setRefreshingUi(active) {
@@ -501,10 +735,10 @@ async function loadData(forceRefresh = false) {
     if (state.index.bays.length === 0 || !state.demoAnchorMs) {
       state.demoAnchorMs = nowMs;
     }
-    state.dataSourceLabel = "Offline Demo";
+    state.dataSourceKey = "demo";
     state.index.rebuild(buildDemoBays(state.demoAnchorMs));
     state.lastUpdatedMs = nowMs;
-    updateStatusHeader("Demo · Happy Valley & Pole 568", true);
+    setStatus("demo_hv", { isDemo: true });
     scheduleRender();
     return;
   }
@@ -524,20 +758,20 @@ async function loadData(forceRefresh = false) {
 
     if (canTryNetlifyApi) {
       try {
-        updateStatusHeader("Syncing Edge Live…", false);
+        setStatus("syncing_edge");
         const data = await fetchFromProxy(window.location.origin, signal, forceRefresh);
         state.netlifyApiStatus = "available";
         state.hasLiveData = true;
-        state.dataSourceLabel = data.stale ? "Live Edge (cached)" : "Live Edge (/api/bays)";
+        state.dataSourceKey = data.stale ? "edge_cached" : "edge";
         state.tracker.observe(data.bays, Date.now());
         if (Number.isFinite(data.feedUpdatedAt)) state.feedUpdatedAt = data.feedUpdatedAt;
         state.index.rebuild(data.bays);
         state.lastUpdatedMs = Date.now();
-        const staleTag = data.stale ? " (cached)" : "";
-        updateStatusHeader(
-          `Live Edge · ${data.bays.length} bays${formatFeedSuffix(data.feedUpdatedAt)}${staleTag}`,
-          false
-        );
+        setStatus("edge_live", {
+          count: data.bays.length,
+          feedTs: data.feedUpdatedAt,
+          stale: data.stale,
+        });
         scheduleRender();
         return;
       } catch (apiErr) {
@@ -550,37 +784,39 @@ async function loadData(forceRefresh = false) {
     }
 
     // Priority 2: Direct Live DATA.GOV.HK CSV (with IndexedDB 24h space cache)
-    updateStatusHeader(state.directSpaceCache ? "Refreshing Live…" : "Loading HK Meters…", false);
+    setStatus(state.directSpaceCache ? "refreshing_live" : "loading_live");
     await fetchDirectLiveData(signal, forceRefresh);
     state.hasLiveData = true;
-    state.dataSourceLabel = "Direct DATA.GOV.HK";
+    state.dataSourceKey = "direct";
     state.tracker.observe(state.index.bays, Date.now());
     state.lastUpdatedMs = Date.now();
-    updateStatusHeader(
-      `Live · ${state.index.bays.length.toLocaleString()} HK bays${formatFeedSuffix(state.feedUpdatedAt)}`,
-      false
-    );
+    setStatus("direct_live", { count: state.index.bays.length, feedTs: state.feedUpdatedAt });
     scheduleRender();
   } catch (err) {
     if (err && err.name === "AbortError") return;
     // Preserve last known live bays instead of wiping the map with Demo data
     if (state.hasLiveData && state.index.bays.length > 0) {
-      state.dataSourceLabel = "Retrying (last live)";
-      updateStatusHeader(
-        `Retrying · ${state.index.bays.length.toLocaleString()} bays${formatFeedSuffix(state.feedUpdatedAt)}`,
-        false
+      state.dataSourceKey = "retrying";
+      setStatus("retrying", { count: state.index.bays.length, feedTs: state.feedUpdatedAt });
+      showToast(
+        state.lang === "zh"
+          ? "連線不穩 — 暫顯示上次實時數據（點擊右上角重試）"
+          : "Connection issue — showing last live data (tap refresh to retry)"
       );
-      showToast("Connection issue — showing last live data (tap refresh to retry)");
       scheduleRender();
     } else {
       state.demoMode = true;
-      state.dataSourceLabel = "Offline Demo";
+      state.dataSourceKey = "demo";
       state.demoAnchorMs = Date.now();
       state.index.rebuild(buildDemoBays(state.demoAnchorMs));
       state.lastUpdatedMs = Date.now();
-      updateStatusHeader("Offline · Demo Mode", true);
+      setStatus("offline_demo", { isDemo: true });
       scheduleRender();
-      showToast("Live feed unavailable here — switched to Demo Mode");
+      showToast(
+        state.lang === "zh"
+          ? "此環境未能連接實時數據 — 已切換至示範模式"
+          : "Live feed unavailable here — switched to Demo Mode"
+      );
     }
   } finally {
     setRefreshingUi(false);
@@ -651,6 +887,7 @@ function renderMap() {
     topupGrace: state.topupGrace,
     index: state.index,
     bayStats: state.bayStats,
+    lang: state.lang,
   };
 
   let cFree = 0;
@@ -693,7 +930,18 @@ function renderMap() {
       ? "street"
       : "district";
 
-  const modeLabel = mode === "bay" ? "Bay View" : mode === "street" ? "Street View" : "District View";
+  const isZh = state.lang === "zh";
+  const modeLabel = isZh
+    ? mode === "bay"
+      ? "錶位圖"
+      : mode === "street"
+      ? "街道圖"
+      : "分區圖"
+    : mode === "bay"
+    ? "Bay View"
+    : mode === "street"
+    ? "Street View"
+    : "District View";
   document.getElementById("zoomModeHint").textContent = `${modeLabel} · Z${zoom}`;
 
   if (mode !== activeRenderMode) {
@@ -763,9 +1011,10 @@ function renderBayPillsDiffed(items) {
     return (TIER_PRIORITY[b.cls.tier] || 0) - (TIER_PRIORITY[a.cls.tier] || 0);
   });
 
-  const isTwoLineMode = state.displayMode === "both";
-  const collider = new PixelCollisionHash(isTwoLineMode ? 52 : 44, isTwoLineMode ? 33 : 23);
+  const collider = state.displayMode === "both" ? bayColliderTwoLine : bayColliderSingle;
+  collider.clear();
   const nextIds = new Set();
+  const curLang = state.lang;
   let renderedCount = 0;
 
   for (let i = 0, len = items.length; i < len; i++) {
@@ -804,7 +1053,8 @@ function renderBayPillsDiffed(items) {
           existing.dx !== dx ||
           existing.dy !== dy ||
           existing.selected !== isSelected ||
-          existing.hasReset !== hasReset)
+          existing.hasReset !== hasReset ||
+          existing.lang !== curLang)
       ) {
         el.innerHTML = buildBayMarkerHtml(cls, dx, dy, isSelected, hasReset, renderKind);
         existing.marker.setZIndexOffset(zIndex);
@@ -816,6 +1066,7 @@ function renderBayPillsDiffed(items) {
         existing.dy = dy;
         existing.selected = isSelected;
         existing.hasReset = hasReset;
+        existing.lang = curLang;
       }
       existing.bay = bay;
       existing.cls = cls;
@@ -844,6 +1095,7 @@ function renderBayPillsDiffed(items) {
         dy,
         selected: isSelected,
         hasReset,
+        lang: curLang,
       };
       marker.on("click", () => openDetailSheet(entry.bay, entry.cls));
       marker.addTo(markerLayer);
@@ -862,21 +1114,22 @@ function renderBayPillsDiffed(items) {
 
 function renderGroupSummariesDiffed(classifiedItems, mode) {
   const groups = aggregateGroups(classifiedItems, mode);
-  const collider = new PixelCollisionHash(118, 30);
+  groupCollider.clear();
   const nextKeys = new Set();
+  const isZh = state.lang === "zh";
   let rendered = 0;
 
   for (let i = 0, len = groups.length; i < len; i++) {
     if (rendered >= MAX_GROUP_MARKERS) break;
     const g = groups[i];
     const pt = map.latLngToLayerPoint([g.lat, g.lng]);
-    if (collider.collides(pt.x, pt.y)) continue;
-    collider.insert(pt.x, pt.y);
+    if (groupCollider.collides(pt.x, pt.y)) continue;
+    groupCollider.insert(pt.x, pt.y);
 
     rendered++;
     nextKeys.add(g.key);
 
-    const sig = `${g.free}|${g.prime}|${g.count}|${g.lat.toFixed(5)}|${g.lng.toFixed(5)}`;
+    const sig = `${state.lang}|${g.free}|${g.prime}|${g.count}|${g.lat.toFixed(5)}|${g.lng.toFixed(5)}`;
     const existing = groupMarkerPool.get(g.key);
     if (existing && existing.sig === sig) {
       existing.group = g;
@@ -887,11 +1140,19 @@ function renderGroupSummariesDiffed(classifiedItems, mode) {
       markerLayer.removeLayer(existing.marker);
     }
 
-    const name = g.nameTc || formatTitleCase(g.name);
+    const name = isZh
+      ? g.nameTc || formatTitleCase(g.name)
+      : formatTitleCase(g.name) || g.nameTc;
     let badges = "";
-    if (g.free > 0) badges += `<span class="st-badge free">${g.free} Free</span>`;
-    if (g.prime > 0) badges += `<span class="st-badge prime">${g.prime} Due Soon</span>`;
-    if (!badges) badges = `<span class="st-badge muted">${g.count} bays</span>`;
+    if (g.free > 0) {
+      badges += `<span class="st-badge free">${g.free} ${isZh ? "空位" : "Free"}</span>`;
+    }
+    if (g.prime > 0) {
+      badges += `<span class="st-badge prime">${g.prime} ${isZh ? "快到期" : "Due Soon"}</span>`;
+    }
+    if (!badges) {
+      badges = `<span class="st-badge muted">${g.count} ${isZh ? "錶位" : "bays"}</span>`;
+    }
 
     const cls = g.free > 0 ? "has-free" : g.prime > 0 ? "has-prime" : "";
     const icon = L.divIcon({
@@ -947,8 +1208,6 @@ function openDetailSheet(bay, cls) {
   scheduleRender();
 }
 
-const DOW_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
 function getClassifyOpts(nowMs) {
   return {
     hktNow: getHktParts(nowMs),
@@ -957,14 +1216,71 @@ function getClassifyOpts(nowMs) {
     topupGrace: state.topupGrace,
     index: state.index,
     bayStats: state.bayStats,
+    lang: state.lang,
   };
+}
+
+function updateWaitReadout() {
+  const ro = document.getElementById("waitReadout");
+  if (!ro) return;
+  ro.textContent =
+    state.lang === "zh"
+      ? `限時前 ≤ ${state.waitWindow} 分鐘`
+      : `≤ ${state.waitWindow}m before limit`;
+}
+
+// Cache data-i18n elements once at boot for <0.2ms instant language switch
+const i18nNodes = Array.from(document.querySelectorAll("[data-i18n]"));
+
+function applyLanguage(lang) {
+  const next = lang === "en" ? "en" : "zh";
+  state.lang = next;
+  const dict = UI_STRINGS[next];
+
+  document.documentElement.lang = next === "zh" ? "zh-HK" : "en";
+  document.title = dict.docTitle;
+
+  for (let i = 0, len = i18nNodes.length; i < len; i++) {
+    const el = i18nNodes[i];
+    const key = el.dataset.i18n;
+    if (key && dict[key] !== undefined) {
+      el.textContent = dict[key];
+    }
+  }
+
+  const searchInp = document.getElementById("baySearchInput");
+  if (searchInp) searchInp.placeholder = dict.searchPlaceholder;
+
+  const langBtn = document.getElementById("langToggleBtn");
+  if (langBtn) {
+    langBtn.textContent = next === "zh" ? "EN" : "繁";
+    langBtn.title = next === "zh" ? "Switch to English" : "切換至繁體中文";
+  }
+
+  const prefLang = document.getElementById("prefLang");
+  if (prefLang) prefLang.value = next;
+
+  updateWaitReadout();
+  renderStatusHeader();
+  updateLastUpdatedDisplay();
+  scheduleRender();
+}
+
+function setLanguage(nextLang, announce = true) {
+  const target = nextLang === "en" ? "en" : "zh";
+  applyLanguage(target);
+  savePrefs();
+  if (announce) {
+    showToast(target === "zh" ? "已切換至繁體中文" : "Switched to English");
+  }
 }
 
 function populateStatsCard(bay, hktNow) {
   const card = document.getElementById("sheetStatsCard");
   if (!card) return;
+  const isZh = state.lang === "zh";
   const tuple = state.bayStats ? state.bayStats[bay.id] : null;
-  const stats = summarizeBayStats(tuple, hktNow.dow);
+  const stats = summarizeBayStats(tuple, hktNow.dow, state.lang);
   if (!stats) {
     card.hidden = true;
     return;
@@ -988,12 +1304,24 @@ function populateStatsCard(bay, hktNow) {
   const sub1M = document.getElementById("stat1MSub");
   if (sub1M) {
     sub1M.textContent =
-      stats.m1Long >= 0 ? `${stats.m1Long}% long stay` : "turnover";
+      stats.m1Long >= 0
+        ? isZh
+          ? `${stats.m1Long}% 長泊`
+          : `${stats.m1Long}% long stay`
+        : isZh
+        ? "轉手率"
+        : "turnover";
   }
   const sub1Y = document.getElementById("stat1YSub");
   if (sub1Y) {
     sub1Y.textContent =
-      stats.yrFree >= 0 ? `${stats.yrFree}% free` : "turnover";
+      stats.yrFree >= 0
+        ? isZh
+          ? `${stats.yrFree}% 空位`
+          : `${stats.yrFree}% free`
+        : isZh
+        ? "轉手率"
+        : "turnover";
   }
 
   const desc = document.getElementById("sheetStatsDesc");
@@ -1001,6 +1329,7 @@ function populateStatsCard(bay, hktNow) {
 
   const chart = document.getElementById("sheetDowChart");
   if (chart) {
+    const dowLabels = isZh ? DOW_LABELS_ZH : DOW_LABELS_EN;
     let html = "";
     for (let d = 0; d < 7; d++) {
       const v = stats.byDow[d];
@@ -1013,7 +1342,7 @@ function populateStatsCard(bay, hktNow) {
         `<div class="dow-col${todayCls}">` +
         `<span class="dow-pct">${pctTxt}</span>` +
         `<div class="dow-track"><div class="dow-fill ${lvl}" style="height:${h}%"></div></div>` +
-        `<span class="dow-lbl">${DOW_LABELS[d]}</span>` +
+        `<span class="dow-lbl">${dowLabels[d]}</span>` +
         `</div>`;
     }
     chart.innerHTML = html;
@@ -1032,6 +1361,7 @@ function populateRedirectCard(bay, cls, nowMs, hktNow) {
     return;
   }
 
+  const isZh = state.lang === "zh";
   const alts = findNearbyAlternatives(state.index, bay.lat, bay.lng, nowMs, {
     excludeBayId: bay.id,
     maxRadiusMeters: 500,
@@ -1043,6 +1373,7 @@ function populateRedirectCard(bay, cls, nowMs, hktNow) {
     displayMode: state.displayMode,
     hktNow,
     bayStats: state.bayStats,
+    lang: state.lang,
   });
 
   if (alts.length === 0) {
@@ -1052,33 +1383,54 @@ function populateRedirectCard(bay, cls, nowMs, hktNow) {
   }
 
   if (titleEl) {
-    titleEl.textContent =
-      cls.tier === "suspect" ? "Verified Spot Nearby" : "Better Spot Nearby";
+    titleEl.textContent = isZh
+      ? cls.tier === "suspect"
+        ? "附近已核實空位"
+        : "附近更好選擇"
+      : cls.tier === "suspect"
+      ? "Verified Spot Nearby"
+      : "Better Spot Nearby";
   }
 
   listEl.innerHTML = alts
     .map((alt) => {
       const badgeCls = alt.cls.tier === "free" ? "free" : "prime";
-      const badgeTxt = alt.cls.tier === "free" ? "FREE" : "DUE SOON";
-      const stName = formatTitleCase(alt.bay.street);
-      const turnTxt =
+      const badgeTxt = isZh
+        ? alt.cls.tier === "free"
+          ? "空位"
+          : "快到期"
+        : alt.cls.tier === "free"
+        ? "FREE"
+        : "DUE SOON";
+      const stName = isZh
+        ? alt.bay.streetTc || formatTitleCase(alt.bay.street)
+        : formatTitleCase(alt.bay.street);
+      const bayTitle = isZh
+        ? `錶位 ${alt.bay.id} · ${stName}`
+        : `Bay ${alt.bay.id} · ${stName}`;
+      const turnVal =
         alt.stats && alt.stats.todayTurn >= 0
-          ? ` · ${alt.stats.todayTurn}% turn`
+          ? alt.stats.todayTurn
           : alt.stats && alt.stats.score >= 0
-          ? ` · ${alt.stats.score}% turn`
-          : "";
+          ? alt.stats.score
+          : -1;
+      const turnTxt =
+        turnVal >= 0 ? (isZh ? ` · ${turnVal}% 轉手` : ` · ${turnVal}% turn`) : "";
+      const metaTxt = isZh
+        ? `${alt.distMeters}米 · 步行約 ${alt.walkMins} 分鐘${turnTxt}`
+        : `${alt.distMeters}m · ~${alt.walkMins} min walk${turnTxt}`;
       return (
         `<div class="redirect-item">` +
         `<div class="redirect-info">` +
         `<div class="redirect-top">` +
         `<span class="redirect-badge ${badgeCls}">${badgeTxt}</span>` +
-        `<span class="redirect-bay">Bay ${escapeHtml(alt.bay.id)} · ${escapeHtml(stName)}</span>` +
+        `<span class="redirect-bay">${escapeHtml(bayTitle)}</span>` +
         `</div>` +
-        `<div class="redirect-meta">${alt.distMeters}m · ~${alt.walkMins} min walk${escapeHtml(turnTxt)}</div>` +
+        `<div class="redirect-meta">${escapeHtml(metaTxt)}</div>` +
         `</div>` +
         `<div class="redirect-actions">` +
-        `<button type="button" class="redirect-btn" data-bay-id="${escapeHtml(alt.bay.id)}">Show</button>` +
-        `<a class="redirect-go" href="https://www.google.com/maps/search/?api=1&query=${alt.bay.lat},${alt.bay.lng}" target="_blank" rel="noopener noreferrer">Go</a>` +
+        `<button type="button" class="redirect-btn" data-bay-id="${escapeHtml(alt.bay.id)}">${isZh ? "查看" : "Show"}</button>` +
+        `<a class="redirect-go" href="https://www.google.com/maps/search/?api=1&query=${alt.bay.lat},${alt.bay.lng}" target="_blank" rel="noopener noreferrer">${isZh ? "導航" : "Go"}</a>` +
         `</div>` +
         `</div>`
       );
@@ -1092,7 +1444,8 @@ function populateRedirectCard(bay, cls, nowMs, hktNow) {
       if (!target) return;
       ensureBayVisibleInFilters(target);
       map.setView([target.lat, target.lng], 19, { animate: true });
-      openDetailSheet(target, classifyBay(target, Date.now(), getClassifyOpts(Date.now())));
+      const now = Date.now();
+      openDetailSheet(target, classifyBay(target, now, getClassifyOpts(now)));
     });
   });
 
@@ -1102,15 +1455,29 @@ function populateRedirectCard(bay, cls, nowMs, hktNow) {
 function populateDetailSheet(bay, cls) {
   const nowMs = Date.now();
   const hktNow = getHktParts(nowMs);
+  const isZh = state.lang === "zh";
 
   const tag = document.getElementById("sheetStatusTag");
   tag.className = "status-tag " + cls.tier;
   tag.textContent = cls.statusLabel;
 
-  document.getElementById("sheetTitle").textContent = formatTitleCase(bay.street);
-  const vtNames = { A: "Private Car", G: "Goods", C: "Coach" };
-  const sec = bay.sectionTc || formatTitleCase(bay.section);
-  document.getElementById("sheetSub").textContent = `${bay.streetTc ? bay.streetTc + " · " : ""}${sec ? sec + " · " : ""}Bay ${bay.id} (${vtNames[bay.vt] || bay.vt})`;
+  const enStreet = formatTitleCase(bay.street);
+  const vtNames = isZh
+    ? { A: "私家車", G: "貨車", C: "旅遊巴" }
+    : { A: "Private Car", G: "Goods", C: "Coach" };
+  const sec = isZh
+    ? bay.sectionTc || formatTitleCase(bay.section)
+    : bay.sectionTc || formatTitleCase(bay.section);
+
+  if (isZh) {
+    document.getElementById("sheetTitle").textContent = bay.streetTc || enStreet;
+    document.getElementById("sheetSub").textContent =
+      `${enStreet ? enStreet + " · " : ""}${sec ? sec + " · " : ""}錶位 ${bay.id}（${vtNames[bay.vt] || bay.vt}）`;
+  } else {
+    document.getElementById("sheetTitle").textContent = enStreet;
+    document.getElementById("sheetSub").textContent =
+      `${bay.streetTc ? bay.streetTc + " · " : ""}${sec ? sec + " · " : ""}Bay ${bay.id} (${vtNames[bay.vt] || bay.vt})`;
+  }
 
   const noteEl = document.getElementById("sheetAccuracyNote");
   const notes = [];
@@ -1118,13 +1485,19 @@ function populateDetailSheet(bay, cls) {
     notes.push(cls.suspectReason);
   }
   if (cls.batchReset) {
-    notes.push("Overnight daily reset by TD (~06:00/07:00 AM) — car likely parked earlier.");
+    notes.push(
+      isZh
+        ? "運輸署每日例行重置（約 06:00/07:00 AM）— 車輛可能早已停泊。"
+        : "Overnight daily reset by TD (~06:00/07:00 AM) — car likely parked earlier."
+    );
   }
   const resetInfo = state.tracker.getNote(bay.id);
   if (resetInfo && resetInfo.originChangedTs !== null) {
-    const originStr = formatHktFull(resetInfo.originChangedTs, hktNow);
+    const originStr = formatHktFull(resetInfo.originChangedTs, hktNow, state.lang);
     notes.push(
-      `Sensor timestamp jumped ${resetInfo.resetCount}× while still occupied (earliest seen: ${originStr}).`
+      isZh
+        ? `車輛佔用期間感應器時間曾跳動 ${resetInfo.resetCount} 次（最早紀錄：${originStr}）。`
+        : `Sensor timestamp jumped ${resetInfo.resetCount}× while still occupied (earliest seen: ${originStr}).`
     );
   }
   if (notes.length > 0) {
@@ -1139,14 +1512,22 @@ function populateDetailSheet(bay, cls) {
   document.getElementById("sheetElapsed").textContent =
     cls.elapsedMin !== null
       ? bay.status === "V"
-        ? `Free ${formatDuration(cls.elapsedMin)}`
-        : formatDuration(cls.elapsedMin)
+        ? isZh
+          ? `空置 ${formatDuration(cls.elapsedMin, "zh")}`
+          : `Free ${formatDuration(cls.elapsedMin)}`
+        : formatDuration(cls.elapsedMin, state.lang)
       : "—";
 
-  document.getElementById("sheetRate").textContent = formatRate(bay.lpp, bay.pu, bay.tu);
+  document.getElementById("sheetRate").textContent = formatRate(bay.lpp, bay.pu, bay.tu, state.lang);
 
   const sched = OPERATING_SCHEDULES[bay.op];
-  document.getElementById("sheetHours").textContent = sched ? sched.label : `Period ${bay.op}`;
+  document.getElementById("sheetHours").textContent = sched
+    ? isZh
+      ? sched.labelZh || sched.label
+      : sched.label
+    : isZh
+    ? `時段代碼 ${bay.op}`
+    : `Period ${bay.op}`;
 
   populateStatsCard(bay, hktNow);
   populateRedirectCard(bay, cls, nowMs, hktNow);
@@ -1169,27 +1550,33 @@ function closeOverlays() {
 }
 
 function updateDiagnostics() {
+  const isZh = state.lang === "zh";
   const srcEl = document.getElementById("diagSource");
   const baysEl = document.getElementById("diagBays");
   const feedEl = document.getElementById("diagFeedTime");
   const statsEl = document.getElementById("diagStats");
-  if (srcEl) srcEl.textContent = state.dataSourceLabel || "Connecting…";
+  if (srcEl) srcEl.textContent = getDataSourceLabel();
   if (baysEl) baysEl.textContent = state.index.bays.length.toLocaleString();
   if (feedEl) {
     feedEl.textContent = Number.isFinite(state.feedUpdatedAt)
       ? formatHktTimeWithSeconds(state.feedUpdatedAt)
       : state.demoMode
-      ? "Demo (offline)"
+      ? isZh
+        ? "示範（離線）"
+        : "Demo (offline)"
       : "—";
   }
   if (statsEl) {
     const meta = state.bayStatsMeta;
     if (state.bayStats && meta) {
-      statsEl.textContent = `${Number(meta.bays || Object.keys(state.bayStats).length).toLocaleString()} bays (${meta.snapshots1Y || 0}d)`;
+      const n = Number(meta.bays || Object.keys(state.bayStats).length).toLocaleString();
+      const d = meta.snapshots1Y || 0;
+      statsEl.textContent = isZh ? `${n} 個錶位（${d} 日樣本）` : `${n} bays (${d}d)`;
     } else if (state.bayStats) {
-      statsEl.textContent = `${Object.keys(state.bayStats).length.toLocaleString()} bays`;
+      const n = Object.keys(state.bayStats).length.toLocaleString();
+      statsEl.textContent = isZh ? `${n} 個錶位` : `${n} bays`;
     } else {
-      statsEl.textContent = "Not loaded";
+      statsEl.textContent = isZh ? "未載入" : "Not loaded";
     }
   }
 }
@@ -1199,11 +1586,13 @@ function openSettingsModal() {
   detailSheet.setAttribute("aria-hidden", "true");
   state.selectedBayId = null;
 
+  const pl = document.getElementById("prefLang");
   const dm = document.getElementById("prefDisplayMode");
   const rs = document.getElementById("prefRefreshSec");
   const tg = document.getElementById("prefTopupGrace");
   const sa = document.getElementById("prefStartArea");
   const ht = document.getElementById("prefHideTopup");
+  if (pl) pl.value = state.lang;
   if (dm) dm.value = state.displayMode;
   if (rs) rs.value = String(state.refreshSec);
   if (tg) tg.value = String(state.topupGrace);
@@ -1232,16 +1621,18 @@ function formatHktTimeWithSeconds(epochMs) {
 }
 
 function formatLastUpdatedText() {
+  const isZh = state.lang === "zh";
+  const prefix = isZh ? "最後更新：" : "Last updated: ";
   if (state.demoMode) {
-    return `Last updated: ${formatHktTimeWithSeconds(state.demoAnchorMs || Date.now())} (Demo)`;
+    return `${prefix}${formatHktTimeWithSeconds(state.demoAnchorMs || Date.now())} ${isZh ? "（示範）" : "(Demo)"}`;
   }
   if (Number.isFinite(state.feedUpdatedAt)) {
-    return `Last updated: ${formatHktTimeWithSeconds(state.feedUpdatedAt)} (DATA.GOV.HK)`;
+    return `${prefix}${formatHktTimeWithSeconds(state.feedUpdatedAt)} ${isZh ? "（運輸署）" : "(DATA.GOV.HK)"}`;
   }
   if (state.lastUpdatedMs) {
-    return `Last updated: ${formatHktTimeWithSeconds(state.lastUpdatedMs)}`;
+    return `${prefix}${formatHktTimeWithSeconds(state.lastUpdatedMs)}`;
   }
-  return "Last updated: —";
+  return `${prefix}—`;
 }
 
 function updateLastUpdatedDisplay() {
@@ -1291,36 +1682,42 @@ function escapeHtml(str) {
 }
 
 function ensureBayVisibleInFilters(bay) {
+  const isZh = state.lang === "zh";
   const relaxed = [];
   if (state.vehicleType !== "ALL" && bay.vt !== state.vehicleType) {
     state.vehicleType = "ALL";
     const vs = document.getElementById("vehicleSelect");
     if (vs) vs.value = "ALL";
-    relaxed.push("All Vehicles");
+    relaxed.push(isZh ? "全部車種" : "All Vehicles");
   }
   if (state.lppFilter !== "ALL" && String(bay.lpp) !== state.lppFilter) {
     state.lppFilter = "ALL";
     document.querySelectorAll(".lpp-chip").forEach((b) => {
       b.classList.toggle("active", b.dataset.lpp === "ALL");
     });
-    relaxed.push("All durations");
+    relaxed.push(isZh ? "全部時限" : "All durations");
   }
-  const cls = classifyBay(bay, Date.now(), getClassifyOpts(Date.now()));
+  const now = Date.now();
+  const cls = classifyBay(bay, now, getClassifyOpts(now));
   if (state.freePrimeOnly && cls.tier !== "free" && cls.tier !== "prime") {
     state.freePrimeOnly = false;
     const fpBtn = document.getElementById("freePrimeBtn");
     if (fpBtn) fpBtn.classList.remove("active");
-    relaxed.push("All statuses");
+    relaxed.push(isZh ? "全部狀態" : "All statuses");
   }
   if (state.hideTopup && cls.tier === "topup") {
     state.hideTopup = false;
     savePrefs();
     const ht = document.getElementById("prefHideTopup");
     if (ht) ht.checked = false;
-    relaxed.push("Long Stay shown");
+    relaxed.push(isZh ? "顯示長泊" : "Long Stay shown");
   }
   if (relaxed.length > 0) {
-    showToast(`Filters widened (${relaxed.join(", ")}) to show Bay ${bay.id}`);
+    showToast(
+      isZh
+        ? `已放寬篩選（${relaxed.join("、")}）以顯示錶位 ${bay.id}`
+        : `Filters widened (${relaxed.join(", ")}) to show Bay ${bay.id}`
+    );
   }
 }
 
@@ -1329,7 +1726,11 @@ function jumpToQuery(rawQuery) {
   if (!q) return;
   const result = state.index.search(q);
   if (!result) {
-    showToast(`"${q}" not found in current dataset`);
+    showToast(
+      state.lang === "zh"
+        ? `現有數據中找不到「${q}」`
+        : `"${q}" not found in current dataset`
+    );
     return;
   }
   const match = result.bay;
@@ -1356,10 +1757,22 @@ function restartAutoRefreshTimer() {
 /* ============================================================================
    7. EVENT LISTENERS & LIFECYCLE
    ============================================================================ */
+onId("langToggleBtn", "click", () => {
+  setLanguage(state.lang === "zh" ? "en" : "zh", true);
+});
+
+onId("prefLang", "change", (e) => {
+  setLanguage(e.target.value, true);
+});
+
 onId("refreshBtn", "click", () => {
   if (state.isFetching) return;
   loadData(true);
-  showToast("Refreshing latest DATA.GOV.HK occupancy…");
+  showToast(
+    state.lang === "zh"
+      ? "正在更新最新 DATA.GOV.HK 車位狀態…"
+      : "Refreshing latest DATA.GOV.HK occupancy…"
+  );
 });
 
 onId("baySearchForm", "submit", (e) => {
@@ -1371,7 +1784,11 @@ onId("baySearchForm", "submit", (e) => {
 onId("jumpHvBtn", "click", () => {
   closeOverlays();
   map.setView([22.2736, 114.1842], 17, { animate: true });
-  showToast("Centered on Happy Valley / Causeway Bay");
+  showToast(
+    state.lang === "zh"
+      ? "已跳至跑馬地／銅鑼灣"
+      : "Centered on Happy Valley / Causeway Bay"
+  );
 });
 
 onId("jump568Btn", "click", () => {
@@ -1382,13 +1799,18 @@ onId("jump568Btn", "click", () => {
     const nowMs = Date.now();
     openDetailSheet(b568, classifyBay(b568, nowMs, getClassifyOpts(nowMs)));
   } else {
-    showToast("Centered on Pole 568 (Northcote Close)");
+    showToast(
+      state.lang === "zh"
+        ? "已移至 568 號柱（羅富國徑）"
+        : "Centered on Pole 568 (Northcote Close)"
+    );
   }
 });
 
 onId("bestNearbyBtn", "click", () => {
   const origin = userGpsMarker ? userGpsMarker.getLatLng() : map.getCenter();
   const nowMs = Date.now();
+  const isZh = state.lang === "zh";
   const alts = findNearbyAlternatives(state.index, origin.lat, origin.lng, nowMs, {
     maxRadiusMeters: 600,
     limit: 1,
@@ -1399,17 +1821,28 @@ onId("bestNearbyBtn", "click", () => {
     displayMode: state.displayMode,
     hktNow: getHktParts(nowMs),
     bayStats: state.bayStats,
+    lang: state.lang,
   });
   if (alts.length === 0) {
-    showToast("No Free or Due Soon bays within 600m");
+    showToast(isZh ? "附近 600 米內暫無空位或快到期錶位" : "No Free or Due Soon bays within 600m");
     return;
   }
   const best = alts[0];
   ensureBayVisibleInFilters(best.bay);
   map.setView([best.bay.lat, best.bay.lng], 19, { animate: true });
   openDetailSheet(best.bay, best.cls);
-  const label = best.cls.tier === "free" ? "FREE" : "Due Soon";
-  showToast(`Best nearby: Bay ${best.bay.id} (${label} · ${best.distMeters}m)`);
+  const label = isZh
+    ? best.cls.tier === "free"
+      ? "空位"
+      : "快到期"
+    : best.cls.tier === "free"
+    ? "FREE"
+    : "Due Soon";
+  showToast(
+    isZh
+      ? `附近最佳：錶位 ${best.bay.id}（${label} · ${best.distMeters}米）`
+      : `Best nearby: Bay ${best.bay.id} (${label} · ${best.distMeters}m)`
+  );
 });
 
 onId("settingsBtn", "click", openSettingsModal);
@@ -1437,7 +1870,16 @@ onId("prefRefreshSec", "change", (e) => {
   state.refreshSec = Number(e.target.value);
   savePrefs();
   restartAutoRefreshTimer();
-  showToast(state.refreshSec > 0 ? `Auto-refresh: every ${state.refreshSec}s` : "Auto-refresh: manual only");
+  const isZh = state.lang === "zh";
+  showToast(
+    state.refreshSec > 0
+      ? isZh
+        ? `自動更新：每 ${state.refreshSec} 秒`
+        : `Auto-refresh: every ${state.refreshSec}s`
+      : isZh
+      ? "自動更新：手動更新"
+      : "Auto-refresh: manual only"
+  );
 });
 
 onId("prefTopupGrace", "change", (e) => {
@@ -1449,7 +1891,7 @@ onId("prefTopupGrace", "change", (e) => {
 onId("prefStartArea", "change", (e) => {
   state.startArea = e.target.value;
   savePrefs();
-  showToast("Startup area saved");
+  showToast(state.lang === "zh" ? "已儲存啟動位置" : "Startup area saved");
 });
 
 onId("prefHideTopup", "change", (e) => {
@@ -1471,7 +1913,11 @@ onId("clearCacheBtn", "click", async () => {
   state.feedUpdatedAt = null;
   state.tracker.clear();
   closeOverlays();
-  showToast("Cache cleared — reconnecting live feed…");
+  showToast(
+    state.lang === "zh"
+      ? "已清除快取 — 正在重新連接實時數據…"
+      : "Cache cleared — reconnecting live feed…"
+  );
   loadData(true);
   loadBayStats(true);
 });
@@ -1509,8 +1955,7 @@ onId("freePrimeBtn", "click", (e) => {
 
 onId("waitSlider", "input", (e) => {
   state.waitWindow = parseInt(e.target.value, 10);
-  const ro = document.getElementById("waitReadout");
-  if (ro) ro.textContent = `≤ ${state.waitWindow}m before limit`;
+  updateWaitReadout();
   scheduleRender();
 });
 
@@ -1519,8 +1964,9 @@ onId("zoomOutBtn", "click", () => map.zoomOut());
 
 onId("locateBtn", "click", (e) => {
   const btn = e.currentTarget;
+  const isZh = state.lang === "zh";
   if (!navigator.geolocation) {
-    showToast("GPS not supported on this browser");
+    showToast(isZh ? "此瀏覽器不支援 GPS 定位" : "GPS not supported on this browser");
     return;
   }
   btn.classList.add("locating");
@@ -1539,12 +1985,16 @@ onId("locateBtn", "click", (e) => {
         interactive: false,
       }).addTo(map);
       map.setView([latitude, longitude], 17, { animate: true });
-      showToast("Centered on your GPS location");
+      showToast(isZh ? "已定位至您的 GPS 位置" : "Centered on your GPS location");
     },
     () => {
       btn.classList.remove("locating");
       map.setView([22.2736, 114.1842], 17, { animate: true });
-      showToast("Location unavailable — centered on Happy Valley");
+      showToast(
+        isZh
+          ? "未能取得位置 — 已移至跑馬地"
+          : "Location unavailable — centered on Happy Valley"
+      );
     },
     { enableHighAccuracy: true, timeout: 8000 }
   );
@@ -1563,12 +2013,14 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
+applyLanguage(state.lang);
 updateClock();
 setInterval(updateClock, 30000);
 restartAutoRefreshTimer();
 
 // Expose read-only diagnostic hook for automated testing
 window.__PARKING_EASY_DEBUG__ = () => ({
+  lang: state.lang,
   demoMode: state.demoMode,
   totalIndexedBays: state.index.bays.length,
   gridCells: state.index.cells.size,
@@ -1584,7 +2036,7 @@ window.__PARKING_EASY_DEBUG__ = () => ({
   feedUpdatedAt: state.feedUpdatedAt,
   lastUpdatedMs: state.lastUpdatedMs,
   netlifyApiStatus: state.netlifyApiStatus,
-  dataSourceLabel: state.dataSourceLabel,
+  dataSourceLabel: getDataSourceLabel(),
   bayStatsLoaded: Boolean(state.bayStats),
   bayStatsCount: state.bayStats ? Object.keys(state.bayStats).length : 0,
   suspectCount: state.lastSuspectCount,

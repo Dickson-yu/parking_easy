@@ -49,15 +49,18 @@ export const HK_PUBLIC_HOLIDAYS = new Set([
   20271227, // First weekday after Christmas Day
 ]);
 
+const _hktDate = new Date(0);
+
 export function getHktParts(epochMs) {
-  const shifted = new Date(epochMs + 28800000); // UTC+8 exact (HK has no DST)
-  const year = shifted.getUTCFullYear();
-  const month = shifted.getUTCMonth() + 1;
-  const day = shifted.getUTCDate();
-  const dow = shifted.getUTCDay(); // 0 = Sun, 6 = Sat
-  const hour = shifted.getUTCHours();
-  const minute = shifted.getUTCMinutes();
+  _hktDate.setTime(epochMs + 28800000); // UTC+8 exact (HK has no DST), zero Date allocation
+  const year = _hktDate.getUTCFullYear();
+  const month = _hktDate.getUTCMonth() + 1;
+  const day = _hktDate.getUTCDate();
+  const dow = _hktDate.getUTCDay(); // 0 = Sun, 6 = Sat
+  const hour = _hktDate.getUTCHours();
+  const minute = _hktDate.getUTCMinutes();
   const dayKey = year * 10000 + month * 100 + day;
+  const isHoliday = HK_PUBLIC_HOLIDAYS.has(dayKey);
   return {
     year,
     month,
@@ -67,8 +70,8 @@ export function getHktParts(epochMs) {
     minute,
     dayKey,
     minsOfDay: hour * 60 + minute,
-    isSunOrPh: dow === 0 || HK_PUBLIC_HOLIDAYS.has(dayKey),
-    isHoliday: HK_PUBLIC_HOLIDAYS.has(dayKey),
+    isSunOrPh: dow === 0 || isHoliday,
+    isHoliday,
   };
 }
 
@@ -76,20 +79,23 @@ export function getHktParts(epochMs) {
    2. OFFICIAL TRANSPORT DEPARTMENT OPERATING PERIOD RULES (DATA SPEC)
    Returns one of: "metered" | "free_offhours" | "no_parking"
    ============================================================================ */
-function makeSchedule(label, evalFn) {
-  return { label, eval: evalFn };
+function makeSchedule(label, labelZh, evalFn) {
+  return { label, labelZh, eval: evalFn };
 }
 
 const SCHED_A = makeSchedule(
   "Mon–Sat 08:00–00:00 (Free Sun & PH)",
+  "星期一至六 08:00–00:00（日及公眾假期免費）",
   (h) => (!h.isSunOrPh && h.minsOfDay >= 480 ? "metered" : "free_offhours")
 );
 const SCHED_B = makeSchedule(
   "Mon–Sat 08:00–20:00 (Free Sun & PH)",
+  "星期一至六 08:00–20:00（日及公眾假期免費）",
   (h) => (!h.isSunOrPh && h.minsOfDay >= 480 && h.minsOfDay < 1200 ? "metered" : "free_offhours")
 );
 const SCHED_D = makeSchedule(
   "Mon–Sat 08:00–00:00 · Sun & PH 10:00–22:00",
+  "一至六 08:00–00:00 · 日及假期 10:00–22:00",
   (h) =>
     h.isSunOrPh
       ? h.minsOfDay >= 600 && h.minsOfDay < 1320
@@ -101,30 +107,37 @@ const SCHED_D = makeSchedule(
 );
 const SCHED_E = makeSchedule(
   "Daily 07:00–20:00",
+  "每日 07:00–20:00",
   (h) => (h.minsOfDay >= 420 && h.minsOfDay < 1200 ? "metered" : "free_offhours")
 );
 const SCHED_F = makeSchedule(
   "Daily 08:00–21:00",
+  "每日 08:00–21:00",
   (h) => (h.minsOfDay >= 480 && h.minsOfDay < 1260 ? "metered" : "free_offhours")
 );
 const SCHED_G = makeSchedule(
   "Daily 07:00–19:00",
+  "每日 07:00–19:00",
   (h) => (h.minsOfDay >= 420 && h.minsOfDay < 1140 ? "metered" : "free_offhours")
 );
 const SCHED_H = makeSchedule(
   "Daily 08:00–20:00",
+  "每日 08:00–20:00",
   (h) => (h.minsOfDay >= 480 && h.minsOfDay < 1200 ? "metered" : "free_offhours")
 );
 const SCHED_J = makeSchedule(
   "Daily 08:00–00:00",
+  "每日 08:00–00:00",
   (h) => (h.minsOfDay >= 480 ? "metered" : "free_offhours")
 );
 const SCHED_N = makeSchedule(
   "Daily 19:00–00:00 (Evening Only)",
+  "每日 19:00–00:00（只限晚間）",
   (h) => (h.minsOfDay >= 1140 ? "metered" : "free_offhours")
 );
 const SCHED_P = makeSchedule(
   "Mon–Sat 08:00–20:00 (No Parking Sun)",
+  "星期一至六 08:00–20:00（星期日禁止泊車）",
   (h) => {
     if (h.dow === 0) return "no_parking";
     return h.minsOfDay >= 480 && h.minsOfDay < 1200 ? "metered" : "free_offhours";
@@ -132,6 +145,7 @@ const SCHED_P = makeSchedule(
 );
 const SCHED_Q = makeSchedule(
   "Mon–Sat 08:00–20:00 · Sun & PH 10:00–22:00",
+  "一至六 08:00–20:00 · 日及假期 10:00–22:00",
   (h) =>
     h.isSunOrPh
       ? h.minsOfDay >= 600 && h.minsOfDay < 1320
@@ -143,6 +157,7 @@ const SCHED_Q = makeSchedule(
 );
 const SCHED_S = makeSchedule(
   "No Park Mon–Fri 08–17 · Mon–Fri 17–00 · Sat 08–00 · Sun/PH 10–22",
+  "一至五 08–17 禁泊 · 17–00 / 六 08–00 / 日及假期 10–22",
   (h) => {
     if (h.isSunOrPh) {
       return h.minsOfDay >= 600 && h.minsOfDay < 1320 ? "metered" : "free_offhours";
@@ -156,6 +171,7 @@ const SCHED_S = makeSchedule(
 );
 const SCHED_T = makeSchedule(
   "Mon–Fri 17:30–00:00 · Sat 08:00–00:00 · Sun & PH 10:00–22:00",
+  "一至五 17:30–00:00 · 六 08:00–00:00 · 日及假期 10:00–22:00",
   (h) => {
     if (h.isSunOrPh) {
       return h.minsOfDay >= 600 && h.minsOfDay < 1320 ? "metered" : "free_offhours";
@@ -462,7 +478,8 @@ export class SpatialBayIndex {
     this.cells = new Map();
     this.byId = new Map();
     this.byPole = new Map();
-    this.streetBuckets = new Map(); // normalized street -> first bay sample + count
+    this.streetBuckets = new Map(); // normalized street -> first bay sample
+    this.areaBuckets = new Map(); // subDistrict / district -> first bay sample
     this.bays = bays;
     if (bays.length > 0) this.rebuild(bays);
   }
@@ -478,6 +495,7 @@ export class SpatialBayIndex {
     this.byId.clear();
     this.byPole.clear();
     this.streetBuckets.clear();
+    this.areaBuckets.clear();
 
     const inv = this.invCell;
     for (let i = 0, len = bays.length; i < len; i++) {
@@ -508,6 +526,20 @@ export class SpatialBayIndex {
           this.streetBuckets.set(stKey, {
             street: b.street,
             streetTc: b.streetTc || "",
+            bay: b,
+          });
+        }
+      }
+
+      const areaName = b.subDistrict || b.district;
+      if (areaName) {
+        const areaKey = areaName.toUpperCase();
+        if (!this.areaBuckets.has(areaKey)) {
+          this.areaBuckets.set(areaKey, {
+            area: areaName,
+            areaTc: b.subDistrictTc || b.districtTc || "",
+            district: b.district || "",
+            districtTc: b.districtTc || "",
             bay: b,
           });
         }
@@ -583,7 +615,7 @@ export class SpatialBayIndex {
   }
 
   /**
-   * Fast multi-mode search: exact Bay ID -> Pole ID -> Bay prefix -> Street (EN or TC).
+   * Fast multi-mode search: exact Bay ID -> Pole ID -> Bay prefix -> Street (EN/TC) -> Area/District (EN/TC).
    */
   search(rawQuery) {
     const q = (rawQuery || "").trim();
@@ -612,6 +644,17 @@ export class SpatialBayIndex {
       }
     }
 
+    // 5. Sub-district / District (English or Traditional Chinese)
+    for (const [areaKey, entry] of this.areaBuckets) {
+      if (
+        areaKey.includes(upper) ||
+        (entry.areaTc && entry.areaTc.includes(q)) ||
+        (entry.districtTc && entry.districtTc.includes(q))
+      ) {
+        return { type: "street", bay: entry.bay, street: entry.area, streetTc: entry.areaTc };
+      }
+    }
+
     return null;
   }
 }
@@ -625,18 +668,28 @@ export function pad2(n) {
   return n < 10 ? "0" + n : String(n);
 }
 
-export function formatDuration(mins) {
-  if (mins >= 720) return "12h+";
+export function formatDuration(mins, lang = "en") {
+  const isZh = lang === "zh";
+  if (mins >= 720) return isZh ? "12小時+" : "12h+";
   const m = Math.max(0, Math.round(mins));
-  if (m < 60) return m + "m";
+  if (m < 60) return isZh ? m + "分" : m + "m";
   const h = (m / 60) | 0;
   const rem = m % 60;
+  if (isZh) {
+    return rem === 0 ? h + "小時" : h + "時" + rem + "分";
+  }
   return rem === 0 ? h + "h" : h + "h " + rem + "m";
 }
 
-export function formatHktFull(ts, hktNow) {
-  const p = getHktParts(ts);
+export function formatHktFull(tsOrParts, hktNow, lang = "en") {
+  const p = typeof tsOrParts === "number" ? getHktParts(tsOrParts) : tsOrParts;
   const hhmm = pad2(p.hour) + ":" + pad2(p.minute);
+  if (lang === "zh") {
+    if (p.dayKey < hktNow.dayKey) {
+      return `昨日 ${hhmm} (${pad2(p.day)}/${pad2(p.month)})`;
+    }
+    return `今日 ${hhmm}`;
+  }
   if (p.dayKey < hktNow.dayKey) {
     return `Yest. ${hhmm} (${pad2(p.day)}/${pad2(p.month)})`;
   }
@@ -648,9 +701,13 @@ export function formatTitleCase(str) {
   return str.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
-export function formatRate(lpp, pu, tu) {
-  const lppText = lpp >= 60 ? `${lpp / 60}h max` : `${lpp}m max`;
+export function formatRate(lpp, pu, tu, lang = "en") {
   const price = Number.isInteger(pu) ? String(pu) : Number(pu).toFixed(2).replace(/\.?0+$/, "");
+  if (lang === "zh") {
+    const lppText = lpp >= 60 ? `最長 ${lpp / 60}小時` : `最長 ${lpp}分`;
+    return `${lppText} · $${price}/${tu}分`;
+  }
+  const lppText = lpp >= 60 ? `${lpp / 60}h max` : `${lpp}m max`;
   return `${lppText} · $${price}/${tu}m`;
 }
 
@@ -663,6 +720,7 @@ export function formatRate(lpp, pu, tu) {
 export function detectSuspectFreeBay(bay, nowMs, opts = {}) {
   if (!bay || bay.status !== "V" || bay.meterStatus === "NU") return null;
 
+  const isZh = opts.lang === "zh";
   const vacantMs =
     bay.changedTs !== null && bay.changedTs !== undefined && Number.isFinite(bay.changedTs)
       ? Math.max(0, nowMs - bay.changedTs)
@@ -672,12 +730,17 @@ export function detectSuspectFreeBay(bay, nowMs, opts = {}) {
   let hasActiveSibling = false;
   if (opts.index && opts.index.byPole && bay.pole) {
     const siblings = opts.index.byPole.get(bay.pole) || [];
-    hasActiveSibling = siblings.some(
-      (s) =>
+    for (let i = 0, len = siblings.length; i < len; i++) {
+      const s = siblings[i];
+      if (
         s.id !== bay.id &&
         s.meterStatus === "N" &&
         (s.status === "O" || (Number.isFinite(s.changedTs) && nowMs - s.changedTs < 6 * 3600000))
-    );
+      ) {
+        hasActiveSibling = true;
+        break;
+      }
+    }
   }
 
   let tuple = null;
@@ -688,21 +751,35 @@ export function detectSuspectFreeBay(bay, nowMs, opts = {}) {
   const histSuspect = Boolean(Array.isArray(tuple) && tuple.length >= 14 && tuple[13] === 1);
 
   if (vacantHours !== null && vacantHours >= 24) {
-    const durTxt = vacantHours >= 48 ? `${Math.floor(vacantHours / 24)}d` : `${Math.round(vacantHours)}h`;
-    const reason = hasActiveSibling
+    const durTxt = isZh
+      ? vacantHours >= 48
+        ? `${Math.floor(vacantHours / 24)}日`
+        : `${Math.round(vacantHours)}小時`
+      : vacantHours >= 48
+      ? `${Math.floor(vacantHours / 24)}d`
+      : `${Math.round(vacantHours)}h`;
+    const reason = isZh
+      ? hasActiveSibling
+        ? `連續顯示空位 ${durTxt}，但同柱 ${bay.pole} 另一錶位運作正常 — 疑似感應器故障或車位被封。`
+        : `連續顯示空位 ${durTxt} — 疑似感應器故障或車位被封。`
+      : hasActiveSibling
       ? `Vacant continuously for ${durTxt} while sibling bay on Pole ${bay.pole} is active — likely faulty sensor or blocked bay.`
       : `Vacant continuously for ${durTxt} — likely faulty sensor or blocked space.`;
     return { reason, vacantHours, histSuspect, hasActiveSibling };
   }
 
   if (vacantHours !== null && vacantHours >= 6 && hasActiveSibling) {
-    const reason = `Vacant ${formatDuration(vacantHours * 60)} while sibling bay on Pole ${bay.pole} is active — possible sensor fault or blocked bay.`;
+    const reason = isZh
+      ? `已連續空置 ${formatDuration(vacantHours * 60, "zh")}，同柱 ${bay.pole} 另一錶位有車出入 — 可能感應器故障或車位被封。`
+      : `Vacant ${formatDuration(vacantHours * 60)} while sibling bay on Pole ${bay.pole} is active — possible sensor fault or blocked bay.`;
     return { reason, vacantHours, histSuspect, hasActiveSibling };
   }
 
   if (histSuspect) {
     const yrFree = Number.isFinite(tuple[1]) && tuple[1] >= 0 ? tuple[1] : 90;
-    const reason = `Frequently reports Free (${yrFree}% of 1Y checks) while neighbouring bays stay busy — possible sensor false alarm.`;
+    const reason = isZh
+      ? `過去一年有 ${yrFree}% 時間顯示空位，遠高於附近錶位 — 疑似感應器誤報。`
+      : `Frequently reports Free (${yrFree}% of 1Y checks) while neighbouring bays stay busy — possible sensor false alarm.`;
     return { reason, vacantHours, histSuspect, hasActiveSibling };
   }
 
@@ -712,20 +789,22 @@ export function detectSuspectFreeBay(bay, nowMs, opts = {}) {
 /**
  * Classifies a single bay with zero wasted Date allocations when hktNow is provided.
  * Tiers: "free" | "suspect" | "prime" | "fresh" | "topup" | "offhours" | "nopark" | "unknown"
- * Option B driver labels: Free | Due Soon | Parked | Long Stay
+ * Option B driver labels: Free / 空位 | Due Soon / 快到期 | Parked / 已泊 | Long Stay / 長泊
  */
 export function classifyBay(bay, nowMs, opts = {}) {
   const hktNow = opts.hktNow || getHktParts(nowMs);
   const displayMode = opts.displayMode || "time";
   const waitWindow = opts.waitWindow !== undefined ? opts.waitWindow : 20;
+  const lang = opts.lang === "zh" ? "zh" : "en";
+  const isZh = lang === "zh";
 
   const opState = evaluateOperatingStatus(bay.op, hktNow);
 
   if (opState === "no_parking") {
     return {
       tier: "nopark",
-      pillText: "NO PK",
-      statusLabel: "No Parking Allowed Now",
+      pillText: isZh ? "禁泊" : "NO PK",
+      statusLabel: isZh ? "現時禁止泊車" : "No Parking Allowed Now",
       elapsedMin: null,
       arrivalHkt: "—",
     };
@@ -734,8 +813,8 @@ export function classifyBay(bay, nowMs, opts = {}) {
   if (bay.meterStatus === "NU") {
     return {
       tier: "offhours",
-      pillText: "N/A",
-      statusLabel: "Meter Out of Service",
+      pillText: isZh ? "故障" : "N/A",
+      statusLabel: isZh ? "咪錶暫停服務" : "Meter Out of Service",
       elapsedMin: null,
       arrivalHkt: "—",
     };
@@ -744,10 +823,16 @@ export function classifyBay(bay, nowMs, opts = {}) {
   if (opState === "free_offhours") {
     return {
       tier: "offhours",
-      pillText: "OFF",
-      statusLabel: hktNow.isHoliday ? "Free Today (HK Public Holiday)" : "Outside Operating Hours (Free)",
+      pillText: isZh ? "非收費" : "OFF",
+      statusLabel: isZh
+        ? hktNow.isHoliday
+          ? "公眾假期全日免費"
+          : "非收費時段（免費）"
+        : hktNow.isHoliday
+        ? "Free Today (HK Public Holiday)"
+        : "Outside Operating Hours (Free)",
       elapsedMin: bay.changedTs ? Math.max(0, (nowMs - bay.changedTs) / 60000) : null,
-      arrivalHkt: bay.changedTs ? formatHktFull(bay.changedTs, hktNow) : "—",
+      arrivalHkt: bay.changedTs ? formatHktFull(bay.changedTs, hktNow, lang) : "—",
     };
   }
 
@@ -761,26 +846,30 @@ export function classifyBay(bay, nowMs, opts = {}) {
       const subText =
         displayMode === "both"
           ? suspect.vacantHours !== null && suspect.vacantHours >= 24
-            ? `${Math.floor(suspect.vacantHours / 24)}d?`
+            ? isZh
+              ? `${Math.floor(suspect.vacantHours / 24)}日?`
+              : `${Math.floor(suspect.vacantHours / 24)}d?`
+            : isZh
+            ? "待核"
             : "Check"
           : "";
       return {
         tier: "suspect",
-        pillText: "FREE?",
+        pillText: isZh ? "空位?" : "FREE?",
         subText,
-        statusLabel: "Possible Sensor Issue (Check)",
+        statusLabel: isZh ? "疑感應器異常（請核實）" : "Possible Sensor Issue (Check)",
         elapsedMin,
-        arrivalHkt: bay.changedTs ? formatHktFull(bay.changedTs, hktNow) : "Vacant",
+        arrivalHkt: bay.changedTs ? formatHktFull(bay.changedTs, hktNow, lang) : isZh ? "空置" : "Vacant",
         suspectFree: true,
         suspectReason: suspect.reason,
       };
     }
     return {
       tier: "free",
-      pillText: "FREE",
-      statusLabel: "Free Now",
+      pillText: isZh ? "空位" : "FREE",
+      statusLabel: isZh ? "現有空位" : "Free Now",
       elapsedMin,
-      arrivalHkt: bay.changedTs ? formatHktFull(bay.changedTs, hktNow) : "Vacant",
+      arrivalHkt: bay.changedTs ? formatHktFull(bay.changedTs, hktNow, lang) : isZh ? "空置" : "Vacant",
     };
   }
 
@@ -788,7 +877,7 @@ export function classifyBay(bay, nowMs, opts = {}) {
     return {
       tier: "unknown",
       pillText: "?",
-      statusLabel: "Sensor Status Unknown",
+      statusLabel: isZh ? "感應器狀態不明" : "Sensor Status Unknown",
       elapsedMin: null,
       arrivalHkt: "—",
     };
@@ -798,10 +887,10 @@ export function classifyBay(bay, nowMs, opts = {}) {
   if (bay.changedTs === null || bay.changedTs === undefined || !Number.isFinite(bay.changedTs)) {
     return {
       tier: "unknown",
-      pillText: "OCC",
-      statusLabel: "Occupied (arrival time unavailable)",
+      pillText: isZh ? "已泊" : "OCC",
+      statusLabel: isZh ? "已泊車（未有到達時間）" : "Occupied (arrival time unavailable)",
       elapsedMin: null,
-      arrivalHkt: "Unavailable",
+      arrivalHkt: isZh ? "未提供" : "Unavailable",
     };
   }
 
@@ -809,9 +898,16 @@ export function classifyBay(bay, nowMs, opts = {}) {
   const arrHkt = getHktParts(bay.changedTs);
   const isPrevDay = arrHkt.dayKey < hktNow.dayKey;
   const batchReset = isBatchResetHkt(arrHkt);
-  const elapsedLabel = batchReset && elapsedMin >= 180 ? "Ovn.*" : formatDuration(elapsedMin);
+  const elapsedLabel =
+    batchReset && elapsedMin >= 180
+      ? isZh
+        ? "過夜*"
+        : "Ovn.*"
+      : formatDuration(elapsedMin, lang);
   const arrivalLabel = isPrevDay
-    ? "Yest."
+    ? isZh
+      ? "昨日"
+      : "Yest."
     : pad2(arrHkt.hour) + ":" + pad2(arrHkt.minute) + (batchReset ? "*" : "");
 
   const pillText = displayMode === "elapsed" ? elapsedLabel : arrivalLabel;
@@ -826,24 +922,38 @@ export function classifyBay(bay, nowMs, opts = {}) {
   let statusLabel;
   if (batchReset && elapsedMin > primeEnd) {
     tier = "topup";
-    statusLabel = `Long Stay · Overnight Reset (~${pad2(arrHkt.hour)}:${pad2(arrHkt.minute)} AM)`;
+    statusLabel = isZh
+      ? `長泊 · 過夜重置（約 ${pad2(arrHkt.hour)}:${pad2(arrHkt.minute)} AM）`
+      : `Long Stay · Overnight Reset (~${pad2(arrHkt.hour)}:${pad2(arrHkt.minute)} AM)`;
   } else if (elapsedMin >= primeStart && elapsedMin <= primeEnd) {
     tier = "prime";
     const remain = Math.round(lpp - elapsedMin);
-    const limitTxt = lpp >= 60 ? `${lpp / 60}h` : `${lpp}m`;
-    statusLabel =
-      remain >= 0
-        ? `Due Soon (~${remain}m to ${limitTxt} limit)`
-        : `Due Soon (${Math.abs(remain)}m past limit)`;
+    const limitTxt = isZh
+      ? lpp >= 60
+        ? `${lpp / 60}小時`
+        : `${lpp}分鐘`
+      : lpp >= 60
+      ? `${lpp / 60}h`
+      : `${lpp}m`;
+    statusLabel = isZh
+      ? remain >= 0
+        ? `快到期（距 ${limitTxt} 限時約 ${remain} 分）`
+        : `快到期（已超限時 ${Math.abs(remain)} 分）`
+      : remain >= 0
+      ? `Due Soon (~${remain}m to ${limitTxt} limit)`
+      : `Due Soon (${Math.abs(remain)}m past limit)`;
   } else if (elapsedMin > primeEnd) {
     tier = "topup";
-    statusLabel =
-      isPrevDay || elapsedMin >= 720
-        ? "Long Stay · Overnight / Extended"
-        : `Long Stay (>${topupGrace}m past limit)`;
+    statusLabel = isZh
+      ? isPrevDay || elapsedMin >= 720
+        ? "長泊 · 過夜／長時間停泊"
+        : `長泊（已超限時 >${topupGrace} 分）`
+      : isPrevDay || elapsedMin >= 720
+      ? "Long Stay · Overnight / Extended"
+      : `Long Stay (>${topupGrace}m past limit)`;
   } else {
     tier = "fresh";
-    statusLabel = "Parked";
+    statusLabel = isZh ? "已泊車" : "Parked";
   }
 
   return {
@@ -852,7 +962,7 @@ export function classifyBay(bay, nowMs, opts = {}) {
     subText,
     statusLabel,
     elapsedMin,
-    arrivalHkt: formatHktFull(bay.changedTs, hktNow),
+    arrivalHkt: formatHktFull(arrHkt, hktNow, lang),
     batchReset,
   };
 }
@@ -944,6 +1054,7 @@ export class BayStabilityTracker {
 /* ============================================================================
    6. O(1) 2D PIXEL COLLISION HASH FOR MARKER LAYOUT
    Tight dynamic 1-ring curb-anchored placement (never drifts >56px/36px).
+   Flat numeric bucket storage + clear() reuse eliminates per-frame GC churn.
    ============================================================================ */
 export class PixelCollisionHash {
   constructor(minDx = 44, minDy = 23) {
@@ -961,6 +1072,10 @@ export class PixelCollisionHash {
     this.buckets = new Map();
   }
 
+  clear() {
+    this.buckets.clear();
+  }
+
   _key(bx, by) {
     return ((bx + 32768) << 16) | ((by + 32768) & 0xffff);
   }
@@ -975,9 +1090,8 @@ export class PixelCollisionHash {
       for (let dy = -1; dy <= 1; dy++) {
         const list = this.buckets.get(this._key(bx + dx, by + dy));
         if (!list) continue;
-        for (let i = 0, len = list.length; i < len; i++) {
-          const p = list[i];
-          if (Math.abs(p.x - x) < minDx && Math.abs(p.y - y) < minDy) {
+        for (let i = 0, len = list.length; i < len; i += 2) {
+          if (Math.abs(list[i] - x) < minDx && Math.abs(list[i + 1] - y) < minDy) {
             return true;
           }
         }
@@ -995,7 +1109,7 @@ export class PixelCollisionHash {
       list = [];
       this.buckets.set(key, list);
     }
-    list.push({ x, y });
+    list.push(x, y);
   }
 
   /**
@@ -1023,9 +1137,10 @@ export class PixelCollisionHash {
 /* ============================================================================
    6B. TURNOVER STATS SUMMARY & SMART NEARBY REDIRECT
    ============================================================================ */
-export function summarizeBayStats(tuple, dow = null) {
+export function summarizeBayStats(tuple, dow = null, lang = "en") {
   if (!Array.isArray(tuple) || tuple.length < 13) return null;
 
+  const isZh = lang === "zh";
   const [
     yrTurn,
     yrFree,
@@ -1061,26 +1176,30 @@ export function summarizeBayStats(tuple, dow = null) {
       suspectFree: true,
       score: -1,
       rating: "suspect",
-      ratingLabel: "Possible Sensor Issue",
-      ratingDesc: "Shows Free far more often than neighbouring bays — may be a faulty sensor or blocked space.",
+      ratingLabel: isZh ? "疑感應器異常" : "Possible Sensor Issue",
+      ratingDesc: isZh
+        ? "顯示空位比例遠高於周邊車位，可能感應器故障或車位被封。"
+        : "Shows Free far more often than neighbouring bays — may be a faulty sensor or blocked space.",
     };
   }
 
-  const components = [
-    [m1Turn, 0.35],
-    [d60Turn, 0.30],
-    [yrTurn, 0.20],
-    [todayTurn, 0.15],
-  ];
   let weightedSum = 0;
   let weightTotal = 0;
-  for (let i = 0; i < components.length; i++) {
-    const val = components[i][0];
-    const w = components[i][1];
-    if (Number.isFinite(val) && val >= 0) {
-      weightedSum += val * w;
-      weightTotal += w;
-    }
+  if (Number.isFinite(m1Turn) && m1Turn >= 0) {
+    weightedSum += m1Turn * 0.35;
+    weightTotal += 0.35;
+  }
+  if (Number.isFinite(d60Turn) && d60Turn >= 0) {
+    weightedSum += d60Turn * 0.30;
+    weightTotal += 0.30;
+  }
+  if (Number.isFinite(yrTurn) && yrTurn >= 0) {
+    weightedSum += yrTurn * 0.20;
+    weightTotal += 0.20;
+  }
+  if (Number.isFinite(todayTurn) && todayTurn >= 0) {
+    weightedSum += todayTurn * 0.15;
+    weightTotal += 0.15;
   }
   const score = weightTotal > 0 ? Math.round(weightedSum / weightTotal) : -1;
 
@@ -1089,20 +1208,20 @@ export function summarizeBayStats(tuple, dow = null) {
   let ratingDesc;
   if (score >= 65) {
     rating = "high";
-    ratingLabel = "High Turnover";
-    ratingDesc = "Usually turns over multiple times a day";
+    ratingLabel = isZh ? "高轉手率" : "High Turnover";
+    ratingDesc = isZh ? "每日多次換車，較易等到空位" : "Usually turns over multiple times a day";
   } else if (score >= 40) {
     rating = "moderate";
-    ratingLabel = "Moderate Turnover";
-    ratingDesc = "Mix of short stays and longer parkers";
+    ratingLabel = isZh ? "中轉手率" : "Moderate Turnover";
+    ratingDesc = isZh ? "短泊與長泊參半" : "Mix of short stays and longer parkers";
   } else if (score >= 0) {
     rating = "low";
-    ratingLabel = "Low Turnover";
-    ratingDesc = "Often occupied for long stretches";
+    ratingLabel = isZh ? "低轉手率" : "Low Turnover";
+    ratingDesc = isZh ? "經常長時間被佔用，較難等位" : "Often occupied for long stretches";
   } else {
     rating = "unknown";
-    ratingLabel = "Limited Data";
-    ratingDesc = "Not enough historical samples yet";
+    ratingLabel = isZh ? "數據不足" : "Limited Data";
+    ratingDesc = isZh ? "暫未有足夠歷史樣本" : "Not enough historical samples yet";
   }
 
   return {
@@ -1146,6 +1265,7 @@ export function findNearbyAlternatives(index, originLat, originLng, nowMs, opts 
   const displayMode = opts.displayMode || "both";
   const hktNow = opts.hktNow || getHktParts(nowMs);
   const bayStats = opts.bayStats || null;
+  const lang = opts.lang === "zh" ? "zh" : "en";
 
   const dLat = maxRadiusMeters / 111320;
   const cosLat = Math.max(0.2, Math.cos((originLat * Math.PI) / 180));
@@ -1160,7 +1280,7 @@ export function findNearbyAlternatives(index, originLat, originLng, nowMs, opts 
     lppFilter
   );
 
-  const clsOpts = { hktNow, waitWindow, topupGrace, displayMode, index, bayStats };
+  const clsOpts = { hktNow, waitWindow, topupGrace, displayMode, index, bayStats, lang };
   const ranked = [];
 
   for (let i = 0; i < candidates.length; i++) {
@@ -1177,7 +1297,7 @@ export function findNearbyAlternatives(index, originLat, originLng, nowMs, opts 
     if (bayStats) {
       tuple = bayStats instanceof Map ? bayStats.get(bay.id) : bayStats[bay.id];
     }
-    const stats = summarizeBayStats(tuple, hktNow.dow);
+    const stats = summarizeBayStats(tuple, hktNow.dow, lang);
     if (stats && stats.suspectFree) continue;
 
     const rankScore =

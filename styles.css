@@ -289,6 +289,13 @@ html, body {
   gap: 5px;
   padding: 6px 10px;
 }
+.lang-pill {
+  padding: 6px 9px;
+  font-size: 11.5px;
+  font-weight: 700;
+  min-width: 34px;
+  justify-content: center;
+}
 @keyframes spin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
