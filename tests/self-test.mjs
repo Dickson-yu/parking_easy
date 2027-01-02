@@ -5,18 +5,22 @@ import { performance } from "node:perf_hooks";
 import {
   BayStabilityTracker,
   HK_PUBLIC_HOLIDAYS,
+  MAX_SHORTCUTS,
   OPERATING_SCHEDULES,
   PixelCollisionHash,
   SpatialBayIndex,
+  addMeterPayment,
   aggregateGroups,
   buildDemoBays,
   classifyBay,
   detectSuspectFreeBay,
   evaluateOperatingStatus,
+  evaluateShortcutAlerts,
   findNearbyAlternatives,
   formatDuration,
   formatRate,
   getHktParts,
+  getMeterTimerSnapshot,
   haversineMeters,
   isBatchResetTimestamp,
   mergeSpaceAndOccupancy,
@@ -24,6 +28,8 @@ import {
   parseHktCsvTimestamp,
   parseOccupancyCsv,
   parseSpacesCsv,
+  sanitizeMeterTimer,
+  sanitizeShortcuts,
   summarizeBayStats,
 } from "../js/engine.js";
 import { handleBaysRequest, resetCacheForTest } from "../netlify/functions/bays.mjs";
@@ -447,13 +453,22 @@ await test("Static config & asset integrity (cache-busting, no CORS preflight he
   const matches = toml.match(/Cache-Control\s*=\s*"public,\s*max-age=0,\s*must-revalidate"/g) || [];
   assert.ok(matches.length >= 2, "netlify.toml must set max-age=0, must-revalidate for /js/* and /styles.css");
 
-  // index.html must cache-bust CSS & JS, include Driver Settings, and omit removed buttons
+  // index.html must cache-bust CSS & JS, include Driver Settings, Shortcut Monitor, and Meter Timer tab, and omit removed buttons
   assert.match(html, /href="\.\/styles\.css\?v=[^"]+"/);
   assert.match(html, /src="\.\/js\/app\.js\?v=[^"]+"/);
   assert.ok(html.includes('id="settingsBtn"'));
   assert.ok(html.includes('id="settingsModal"'));
   assert.ok(!html.includes('id="toggleDemoBtn"'));
   assert.ok(!html.includes('id="toggleDisplayBtn"'));
+  assert.ok(!html.includes('id="jumpHvBtn"'), "Hardcoded Happy Valley shortcut must be removed");
+  assert.ok(html.includes('id="addShortcutBtn"'));
+  assert.ok(html.includes('id="shortcutChips"'));
+  assert.ok(html.includes('id="sheetPinBtn"'));
+  assert.ok(html.includes('id="shortcutModal"'));
+  assert.ok(html.includes('id="tabMapBtn"'));
+  assert.ok(html.includes('id="tabTimerBtn"'));
+  assert.ok(html.includes('id="timerView"'));
+  assert.ok(html.includes('id="sheetTimerBtn"'));
 
   // js/app.js must cache-bust engine.js and never send If-None-Match from browser fetch
   assert.match(appJs, /from\s+"\.\/engine\.js\?v=[^"]+"/);
@@ -991,6 +1006,86 @@ await test("Benchmark: Traditional Chinese 60-frame viewport classify + collider
   console.log(`        (Traditional Chinese 60 frames query+classify+collide on 18,000 bays: ${ms.toFixed(2)}ms = ${perFrame.toFixed(3)}ms/frame)`);
   assert.ok(totalPlaced > 0);
   assert.ok(perFrame < 1.5, `Chinese frame budget exceeded: ${perFrame.toFixed(3)}ms/frame`);
+});
+
+await test("User Meter Shortcuts: sanitizeShortcuts deduplicates/caps & evaluateShortcutAlerts suppresses suspect sensors", () => {
+  const messy = [
+    { id: " 2729a ", label: "公司附近非常長既別名測試超過十四字", street: "WONG NAI CHUNG ROAD", lat: 22.2744, lng: 114.1833 },
+    { id: "2729A", label: "duplicate" },
+    { id: "", label: "empty" },
+    ...Array.from({ length: 15 }, (_, i) => ({ id: `10${i}A`, label: `Spot ${i}` })),
+  ];
+  const clean = sanitizeShortcuts(messy);
+  assert.equal(clean.length, MAX_SHORTCUTS);
+  assert.equal(clean[0].id, "2729A");
+  assert.equal(clean[0].label.length, 14);
+
+  const now = hktEpoch(2026, 12, 30, 14, 0);
+  const bays = [
+    { id: "2729A", pole: "2729", street: "WONG NAI CHUNG ROAD", lat: 22.274418, lng: 114.183312, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4, meterStatus: "N", status: "V", changedTs: now - 2 * 60000 },
+    { id: "2731A", pole: "2731", street: "WONG NAI CHUNG ROAD", lat: 22.274233, lng: 114.183398, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4, meterStatus: "N", status: "V", changedTs: now - 36 * 3600000 }, // 36h stuck-vacant -> suspect!
+    { id: "2728B", pole: "2728", street: "WONG NAI CHUNG ROAD", lat: 22.274467, lng: 114.183287, vt: "A", lpp: 120, op: "D", tu: 15, pu: 4, meterStatus: "N", status: "V", changedTs: now - 5 * 60000 },
+  ];
+  const index = new SpatialBayIndex(bays);
+  const watched = sanitizeShortcuts([
+    { id: "2729A", label: "公司" },
+    { id: "2731A", label: "壞錶測試" },
+    { id: "2728B", label: "原本空位" },
+  ]);
+  const prev = new Map([
+    ["2729A", "O"], // O -> V genuine free: MUST alert
+    ["2731A", "O"], // O -> V but 36h stuck-vacant suspect: MUST NOT false-alarm
+    ["2728B", "V"], // V -> V unchanged: MUST NOT re-alert
+  ]);
+  const alerts = evaluateShortcutAlerts(watched, prev, index, now, { lang: "zh" });
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].bay.id, "2729A");
+  assert.equal(prev.get("2729A"), "V");
+  // Next poll with no change -> 0 alerts
+  assert.equal(evaluateShortcutAlerts(watched, prev, index, now + 60000, { lang: "zh" }).length, 0);
+});
+
+await test("Simple Parking Meter Timer: tracks paid times, remaining minutes, HKeMeter top-ups left & expiry", () => {
+  const t0 = hktEpoch(2026, 12, 30, 14, 0);
+  const idle = sanitizeMeterTimer({ lpp: 120 });
+  const snapIdle = getMeterTimerSnapshot(idle, t0);
+  assert.equal(snapIdle.status, "idle");
+  assert.equal(snapIdle.paidCount, 0);
+  assert.equal(snapIdle.topupsLeft, 1);
+  assert.equal(snapIdle.addableMinsLeft, 240);
+
+  // 1st payment: 2h (120m)
+  const paid1 = addMeterPayment(idle, 120, t0);
+  const snap1 = getMeterTimerSnapshot(paid1, t0 + 15 * 60000);
+  assert.equal(snap1.status, "running");
+  assert.equal(snap1.paidCount, 1);
+  assert.equal(snap1.topupsLeft, 1);
+  assert.equal(snap1.remainingMins, 105);
+  assert.equal(snap1.addableMinsLeft, 120);
+  assert.equal(snap1.countdownText, "01:45:00");
+
+  // Warning state at 8 minutes before expiry
+  const snapWarn = getMeterTimerSnapshot(paid1, t0 + 112 * 60000);
+  assert.equal(snapWarn.status, "warning");
+  assert.equal(snapWarn.remainingMins, 8);
+  assert.equal(snapWarn.countdownText, "08:00");
+
+  // 2nd payment (remote HKeMeter top-up +2h) extends from expiresAt (not overwriting remaining 8m!)
+  const paid2 = addMeterPayment(paid1, 120, t0 + 112 * 60000);
+  const snap2 = getMeterTimerSnapshot(paid2, t0 + 112 * 60000);
+  assert.equal(snap2.status, "running");
+  assert.equal(snap2.paidCount, 2);
+  assert.equal(snap2.topupsLeft, 0);
+  assert.equal(snap2.addableMinsLeft, 0);
+  assert.equal(snap2.remainingMins, 128);
+  assert.equal(paid2.history.length, 2);
+
+  // Expired state 12m past final expiry
+  const snapExp = getMeterTimerSnapshot(paid2, paid2.expiresAt + 12 * 60000);
+  assert.equal(snapExp.status, "expired");
+  assert.equal(snapExp.remainingMins, 0);
+  assert.equal(snapExp.overdueMins, 12);
+  assert.equal(snapExp.countdownText, "00:00");
 });
 
 console.log(`\n========================================`);

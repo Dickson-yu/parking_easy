@@ -345,6 +345,56 @@ html, body {
   border-color: var(--free-bg);
   color: #FFFFFF;
 }
+.chip.add-shortcut-chip {
+  background: #FAF5F6;
+  border-color: #D9B4BC;
+  color: var(--enji);
+}
+.chip.add-shortcut-chip:hover {
+  background: #F4E7EA;
+  border-color: var(--enji);
+}
+.shortcut-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.shortcut-chips:empty {
+  display: none;
+}
+.chip.shortcut-chip {
+  padding: 5px 10px;
+  gap: 5px;
+  color: var(--ink);
+}
+.chip.shortcut-chip.tier-free {
+  background: #F0FDF4;
+  border-color: #22C55E;
+  color: #166534;
+}
+.chip.shortcut-chip.tier-prime {
+  background: #FFFBEB;
+  border-color: #F59E0B;
+  color: #92400E;
+}
+.chip.shortcut-chip.tier-suspect {
+  background: var(--suspect-bg);
+  border-style: dashed;
+  border-color: var(--suspect-border);
+  color: var(--suspect-text);
+}
+.shortcut-chip .sc-stat {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  opacity: 0.88;
+}
+.shortcut-chip .sc-name {
+  max-width: 84px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 .bay-search-form {
   display: inline-flex;
@@ -1191,6 +1241,31 @@ input[type="range"].wait-slider::-moz-range-thumb {
   gap: 8px;
 }
 
+.btn-pin {
+  appearance: none;
+  background: var(--bg-linen);
+  color: var(--ink);
+  border: 1px solid var(--border-strong);
+  font-family: var(--font-sans);
+  font-weight: 700;
+  font-size: 12.5px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: all 0.15s ease;
+}
+.btn-pin:hover {
+  background: var(--surface-inset);
+  border-color: var(--ink-mid);
+}
+.btn-pin.pinned {
+  background: #FAF5F6;
+  border-color: var(--enji);
+  color: var(--enji);
+}
+
 .btn-primary {
   flex: 1;
   text-align: center;
@@ -1203,6 +1278,120 @@ input[type="range"].wait-slider::-moz-range-thumb {
   border-radius: 10px;
   border: none;
   cursor: pointer;
+}
+
+/* Meter Monitor Shortcuts Modal */
+.shortcut-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.shortcut-input-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+}
+.shortcut-input {
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-linen);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.shortcut-input.mono {
+  font-family: var(--font-mono);
+}
+.shortcut-add-btn {
+  width: 100%;
+  padding: 9px 12px;
+  font-size: 12.5px;
+}
+.shortcut-modal-hint {
+  font-size: 11px;
+  color: var(--ink-muted);
+  margin-bottom: 10px;
+  line-height: 1.35;
+}
+.shortcut-modal-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.shortcut-empty {
+  text-align: center;
+  font-size: 12px;
+  color: var(--ink-muted);
+  padding: 14px 8px;
+  background: var(--bg-linen);
+  border: 1px dashed var(--border-strong);
+  border-radius: 10px;
+}
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--bg-linen);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+.shortcut-row-info {
+  min-width: 0;
+  flex: 1;
+}
+.shortcut-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.shortcut-row-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.shortcut-row-sub {
+  font-size: 11px;
+  color: var(--ink-mid);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 2px;
+}
+.shortcut-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.shortcut-del-btn {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink-mid);
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.shortcut-del-btn:hover {
+  background: #FEE2E2;
+  border-color: #FCA5A5;
+  color: #991B1B;
 }
 
 /* Driver Settings Modal */
@@ -1339,10 +1528,358 @@ input[type="range"].wait-slider::-moz-range-thumb {
   border-color: var(--ink-mid);
 }
 
+/* 2-Tab Bar (Map vs Simple Meter Timer) */
+.tab-bar {
+  pointer-events: auto;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  background: rgba(250, 248, 245, 0.94);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-sm);
+}
+.tab-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--ink-mid);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 700;
+  padding: 6px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.tab-btn.active {
+  background: var(--ink);
+  color: #FFFFFF;
+}
+.tab-timer-badge {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--free-bg);
+  color: #FFFFFF;
+}
+.tab-timer-badge.warning {
+  background: var(--prime-bg);
+}
+.tab-timer-badge.expired {
+  background: #DC2626;
+}
+.tab-timer-badge[hidden] {
+  display: none;
+}
+
+.filter-strip[hidden],
+.map-fab-stack[hidden],
+.bottom-dock[hidden] {
+  display: none !important;
+}
+
+.btn-timer-shortcut {
+  color: var(--ink);
+}
+
+/* Simple Parking Meter Timer Tab */
+.timer-view {
+  position: absolute;
+  inset: 0;
+  z-index: 460;
+  background: var(--bg-linen);
+  overflow-y: auto;
+  padding: calc(max(10px, env(safe-area-inset-top)) + 106px) 12px calc(max(16px, env(safe-area-inset-bottom)) + 68px);
+}
+.timer-view[hidden] {
+  display: none;
+}
+.timer-container {
+  max-width: 520px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.timer-lcd-card {
+  background: #1C2321;
+  color: #F4F7F5;
+  border-radius: 18px;
+  padding: 16px 16px 14px;
+  box-shadow: var(--shadow-md);
+  border: 1.5px solid #2D3834;
+}
+.timer-lcd-card.status-running {
+  border-color: #15803D;
+}
+.timer-lcd-card.status-warning {
+  border-color: #D97706;
+  background: #271E14;
+}
+.timer-lcd-card.status-expired {
+  border-color: #DC2626;
+  background: #2B1517;
+}
+.timer-lcd-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.timer-bay-tag {
+  font-size: 12px;
+  font-weight: 600;
+  color: #C5D1CC;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.timer-status-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  color: #E5EFEA;
+  flex-shrink: 0;
+}
+.timer-lcd-card.status-running .timer-status-pill {
+  background: rgba(21, 128, 61, 0.35);
+  color: #86EFAC;
+}
+.timer-lcd-card.status-warning .timer-status-pill {
+  background: rgba(217, 119, 6, 0.35);
+  color: #FDE68A;
+}
+.timer-lcd-card.status-expired .timer-status-pill {
+  background: rgba(220, 38, 38, 0.35);
+  color: #FCA5A5;
+}
+.timer-lcd-clock {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 46px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.08;
+  text-align: center;
+  padding: 6px 0;
+  color: #FFFFFF;
+}
+.timer-lcd-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #B8C5BF;
+  margin-top: 2px;
+}
+.timer-expires {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: #E2EBE7;
+}
+.timer-progress-track {
+  margin-top: 10px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+.timer-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #22C55E;
+  transition: width 0.35s linear;
+}
+.timer-lcd-card.status-warning .timer-progress-fill {
+  background: #F59E0B;
+}
+.timer-lcd-card.status-expired .timer-progress-fill {
+  background: #EF4444;
+}
+
+.timer-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.timer-stat-box {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 8px;
+  text-align: center;
+  box-shadow: 0 1px 4px rgba(36, 34, 32, 0.05);
+}
+.timer-stat-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+.timer-stat-val {
+  font-family: var(--font-mono);
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--ink);
+  margin-top: 3px;
+}
+.timer-stat-val.warn {
+  color: #B45309;
+}
+.timer-stat-val.good {
+  color: #166534;
+}
+
+.timer-controls-card,
+.timer-history-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 13px;
+  box-shadow: 0 1px 4px rgba(36, 34, 32, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.timer-history-card[hidden] {
+  display: none;
+}
+.timer-control-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.timer-ctrl-label {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink-mid);
+}
+.timer-seg-group {
+  display: inline-flex;
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 2px;
+  gap: 2px;
+}
+.timer-seg-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--ink-mid);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 700;
+  padding: 5px 11px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.timer-seg-btn.active {
+  background: var(--ink);
+  color: #FFFFFF;
+}
+.timer-pay-btn {
+  width: 100%;
+  padding: 12px 14px;
+  font-size: 14px;
+  border-radius: 12px;
+  background: var(--free-bg);
+}
+.timer-pay-btn.topup {
+  background: var(--prime-bg);
+}
+.timer-pay-btn.limit-hit {
+  background: var(--ink-mid);
+}
+.timer-quick-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.timer-quick-btn,
+.timer-reset-btn {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-linen);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  padding: 8px 4px;
+  border-radius: 10px;
+  cursor: pointer;
+}
+.timer-quick-btn:hover {
+  background: var(--surface-inset);
+}
+.timer-reset-btn {
+  font-family: var(--font-sans);
+  color: #991B1B;
+  border-color: #FECACA;
+  background: #FEF2F2;
+}
+.timer-rule-note {
+  font-size: 11px;
+  color: var(--ink-muted);
+  line-height: 1.4;
+}
+.timer-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.timer-history-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.timer-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.timer-log-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--bg-linen);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+}
+.timer-log-idx {
+  color: var(--ink-muted);
+  font-weight: 700;
+}
+.timer-log-mins {
+  color: #166534;
+  font-weight: 700;
+}
+
 /* Toast */
 .toast {
   position: absolute;
-  top: 112px;
+  top: 160px;
   left: 50%;
   transform: translateX(-50%) translateY(-8px);
   z-index: 750;
@@ -1379,4 +1916,5 @@ input[type="range"].wait-slider::-moz-range-thumb {
   .brand-sub .hide-xs { display: none; }
   .btn-pill { padding: 5px 8px; font-size: 11.5px; }
   .map-fab-stack { bottom: calc(max(12px, env(safe-area-inset-bottom)) + 266px); }
+  .timer-lcd-clock { font-size: 42px; }
 }

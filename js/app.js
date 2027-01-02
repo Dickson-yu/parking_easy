@@ -1,23 +1,30 @@
 import {
   BayStabilityTracker,
+  DEFAULT_METER_TIMER,
+  MAX_SHORTCUTS,
   OPERATING_SCHEDULES,
   SpatialBayIndex,
   PixelCollisionHash,
+  addMeterPayment,
   aggregateGroups,
   buildDemoBays,
   classifyBay,
+  evaluateShortcutAlerts,
   findNearbyAlternatives,
   formatDuration,
   formatHktFull,
   formatRate,
   formatTitleCase,
   getHktParts,
+  getMeterTimerSnapshot,
   mergeSpaceAndOccupancy,
   pad2,
   parseOccupancyCsv,
   parseSpacesCsv,
+  sanitizeMeterTimer,
+  sanitizeShortcuts,
   summarizeBayStats,
-} from "./engine.js?v=20270102zh";
+} from "./engine.js?v=20270102sc";
 
 /* ============================================================================
    1. CONSTANTS, HELPERS & INDEXEDDB PERSISTENT CACHE
@@ -30,7 +37,7 @@ const DIRECT_OCC_URL =
 const SPACE_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const OCC_CACHE_TTL_MS = 50 * 1000; // 50s (< 60s poll interval to eliminate TTL drift!)
 const BAY_STATS_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-const BAY_STATS_URL = "./data/bay-stats.json?v=20270102zh";
+const BAY_STATS_URL = "./data/bay-stats.json?v=20270102sc";
 const PROXY_TIMEOUT_MS = 10000;
 const DIRECT_TIMEOUT_MS = 15000;
 const STREET_ZOOM_THRESHOLD = 17;
@@ -155,9 +162,24 @@ const UI_STRINGS = Object.freeze({
     docTitle: "泊車易 Parking Easy — 香港智能咪錶實時監察",
     brandTitle: "泊車易",
     phBadge: "公眾假期",
+    tabMap: "地圖",
+    tabTimer: "咪錶計時",
     searchPlaceholder: "錶位 / 街道",
     searchGo: "搜尋",
-    jumpHv: "跑馬地",
+    addShortcut: "＋ 監察",
+    shortcutModalTitle: "監察錶位捷徑",
+    shortcutAddBtn: "＋ 新增監察捷徑",
+    shortcutModalHint: "捷徑會於上方即時顯示空位／快到期狀態，有空位時自動提示。",
+    shortcutBayPlaceholder: "錶位 / 燈柱（例：2729A）",
+    shortcutLabelPlaceholder: "別名（選填，例：公司）",
+    sheetStartTimer: "⏱ 計時",
+    timerPaidLbl: "已入錶",
+    timerLeftLbl: "尚可加時",
+    timerAddableLbl: "尚可加時間",
+    timerLimitLbl: "咪錶時限",
+    timerReset: "重設",
+    timerRuleNote: "香港 HKeMeter 規則：首次入錶後可遙距加時 1 次（最長連續 2 個時段）。",
+    timerLogTitle: "今次入錶紀錄",
     bestNearby: "★ 附近最佳",
     vtA: "私家車",
     vtG: "貨車",
@@ -220,9 +242,24 @@ const UI_STRINGS = Object.freeze({
     docTitle: "Parking Easy — HK Smart Meter Monitor",
     brandTitle: "Parking Easy",
     phBadge: "HK PH",
+    tabMap: "Map",
+    tabTimer: "Meter Timer",
     searchPlaceholder: "Bay / Street",
     searchGo: "Go",
-    jumpHv: "Happy Valley",
+    addShortcut: "+ Watch",
+    shortcutModalTitle: "Monitored Meter Shortcuts",
+    shortcutAddBtn: "+ Add Monitor Shortcut",
+    shortcutModalHint: "Pinned meters show live Free / Due Soon status in the top bar and alert you when a bay opens up.",
+    shortcutBayPlaceholder: "Bay / Pole (e.g. 2729A)",
+    shortcutLabelPlaceholder: "Nickname (optional, e.g. Office)",
+    sheetStartTimer: "⏱ Timer",
+    timerPaidLbl: "Paid Times",
+    timerLeftLbl: "Top-Ups Left",
+    timerAddableLbl: "Addable Left",
+    timerLimitLbl: "Meter Limit",
+    timerReset: "Reset",
+    timerRuleNote: "HK HKeMeter rule: 1 initial payment + 1 remote top-up (max 2 consecutive periods).",
+    timerLogTitle: "Payment Log",
     bestNearby: "★ Best Nearby",
     vtA: "Private Car",
     vtG: "Goods Vehicle",
@@ -298,6 +335,8 @@ const DEFAULT_PREFS = {
   hideTopup: false,
   startArea: "last",
   lastView: null,
+  shortcuts: [],
+  meterTimer: { ...DEFAULT_METER_TIMER, history: [] },
 };
 
 function getUrlLangOverride() {
@@ -314,7 +353,14 @@ function loadPrefs() {
   const urlLang = getUrlLangOverride();
   try {
     const raw = window.localStorage.getItem(PREFS_KEY);
-    if (!raw) return { ...DEFAULT_PREFS, lang: urlLang || DEFAULT_PREFS.lang };
+    if (!raw) {
+      return {
+        ...DEFAULT_PREFS,
+        lang: urlLang || DEFAULT_PREFS.lang,
+        shortcuts: [],
+        meterTimer: sanitizeMeterTimer(null),
+      };
+    }
     const parsed = JSON.parse(raw);
     const lang = urlLang || (parsed.lang === "en" || parsed.lang === "zh" ? parsed.lang : DEFAULT_PREFS.lang);
     const displayMode = ["both", "time", "elapsed"].includes(parsed.displayMode)
@@ -341,6 +387,8 @@ function loadPrefs() {
       lv.lng <= 114.6
         ? { lat: lv.lat, lng: lv.lng, zoom: Math.min(20, Math.max(12, Math.round(lv.zoom))) }
         : null;
+    const shortcuts = sanitizeShortcuts(parsed.shortcuts);
+    const meterTimer = sanitizeMeterTimer(parsed.meterTimer);
     return {
       lang,
       displayMode,
@@ -349,9 +397,16 @@ function loadPrefs() {
       hideTopup: Boolean(parsed.hideTopup),
       startArea,
       lastView,
+      shortcuts,
+      meterTimer,
     };
   } catch {
-    return { ...DEFAULT_PREFS, lang: urlLang || DEFAULT_PREFS.lang };
+    return {
+      ...DEFAULT_PREFS,
+      lang: urlLang || DEFAULT_PREFS.lang,
+      shortcuts: [],
+      meterTimer: sanitizeMeterTimer(null),
+    };
   }
 }
 
@@ -367,6 +422,8 @@ function savePrefs() {
         hideTopup: state.hideTopup,
         startArea: state.startArea,
         lastView: state.lastView,
+        shortcuts: state.shortcuts,
+        meterTimer: state.meterTimer,
       })
     );
   } catch {
@@ -378,6 +435,7 @@ const initialPrefs = loadPrefs();
 
 const state = {
   lang: initialPrefs.lang,
+  activeTab: "map", // "map" | "timer"
   demoMode: false,
   hasLiveData: false,
   netlifyApiStatus: "unknown", // "unknown" | "available" | "unavailable"
@@ -396,6 +454,14 @@ const state = {
   hideTopup: initialPrefs.hideTopup,
   startArea: initialPrefs.startArea,
   lastView: initialPrefs.lastView,
+  shortcuts: initialPrefs.shortcuts,
+  shortcutPrevStatus: new Map(),
+  lastShortcutSig: "",
+  meterTimer: initialPrefs.meterTimer,
+  timerTickId: null,
+  lastTimerBadgeSig: "",
+  timerWarned10: false,
+  timerWarned0: false,
   waitWindow: 20,
   vehicleType: "A",
   lppFilter: "ALL",
@@ -767,6 +833,7 @@ async function loadData(forceRefresh = false) {
         if (Number.isFinite(data.feedUpdatedAt)) state.feedUpdatedAt = data.feedUpdatedAt;
         state.index.rebuild(data.bays);
         state.lastUpdatedMs = Date.now();
+        checkShortcutAlerts(state.lastUpdatedMs);
         setStatus("edge_live", {
           count: data.bays.length,
           feedTs: data.feedUpdatedAt,
@@ -790,6 +857,7 @@ async function loadData(forceRefresh = false) {
     state.dataSourceKey = "direct";
     state.tracker.observe(state.index.bays, Date.now());
     state.lastUpdatedMs = Date.now();
+    checkShortcutAlerts(state.lastUpdatedMs);
     setStatus("direct_live", { count: state.index.bays.length, feedTs: state.feedUpdatedAt });
     scheduleRender();
   } catch (err) {
@@ -956,6 +1024,9 @@ function renderMap() {
   } else {
     renderGroupSummariesDiffed(classified, mode);
   }
+
+  // Update live monitored meter shortcut chips (O(k), signature-diffed)
+  renderShortcutChips(nowMs, hktNow);
 
   // Keep open bottom sheet freshly synchronized
   if (state.selectedBayId) {
@@ -1197,9 +1268,11 @@ function renderGroupSummariesDiffed(classifiedItems, mode) {
 const backdrop = document.getElementById("backdrop");
 const detailSheet = document.getElementById("detailSheet");
 const settingsModal = document.getElementById("settingsModal");
+const shortcutModal = document.getElementById("shortcutModal");
 
 function openDetailSheet(bay, cls) {
-  settingsModal.classList.remove("open");
+  if (settingsModal) settingsModal.classList.remove("open");
+  if (shortcutModal) shortcutModal.classList.remove("open");
   state.selectedBayId = bay.id;
   populateDetailSheet(bay, cls);
   backdrop.classList.add("open");
@@ -1250,6 +1323,10 @@ function applyLanguage(lang) {
 
   const searchInp = document.getElementById("baySearchInput");
   if (searchInp) searchInp.placeholder = dict.searchPlaceholder;
+  const scBayInp = document.getElementById("shortcutBayInput");
+  if (scBayInp) scBayInp.placeholder = dict.shortcutBayPlaceholder;
+  const scLblInp = document.getElementById("shortcutLabelInput");
+  if (scLblInp) scLblInp.placeholder = dict.shortcutLabelPlaceholder;
 
   const langBtn = document.getElementById("langToggleBtn");
   if (langBtn) {
@@ -1260,9 +1337,16 @@ function applyLanguage(lang) {
   const prefLang = document.getElementById("prefLang");
   if (prefLang) prefLang.value = next;
 
+  state.lastShortcutSig = "";
+  state.lastTimerBadgeSig = "";
   updateWaitReadout();
   renderStatusHeader();
   updateLastUpdatedDisplay();
+  renderShortcutChips();
+  if (shortcutModal && shortcutModal.classList.contains("open")) {
+    renderShortcutModalList();
+  }
+  renderMeterTimer();
   scheduleRender();
 }
 
@@ -1535,6 +1619,8 @@ function populateDetailSheet(bay, cls) {
   const sheetUpd = document.getElementById("sheetLastUpdated");
   if (sheetUpd) sheetUpd.textContent = formatLastUpdatedText();
 
+  updateSheetPinButton(bay);
+
   document.getElementById("sheetNavLink").href =
     `https://www.google.com/maps/search/?api=1&query=${bay.lat},${bay.lng}`;
 }
@@ -1545,7 +1631,8 @@ function closeOverlays() {
   backdrop.classList.remove("open");
   detailSheet.classList.remove("open");
   detailSheet.setAttribute("aria-hidden", "true");
-  settingsModal.classList.remove("open");
+  if (settingsModal) settingsModal.classList.remove("open");
+  if (shortcutModal) shortcutModal.classList.remove("open");
   if (hadSelection) scheduleRender();
 }
 
@@ -1584,6 +1671,7 @@ function updateDiagnostics() {
 function openSettingsModal() {
   detailSheet.classList.remove("open");
   detailSheet.setAttribute("aria-hidden", "true");
+  if (shortcutModal) shortcutModal.classList.remove("open");
   state.selectedBayId = null;
 
   const pl = document.getElementById("prefLang");
@@ -1602,6 +1690,625 @@ function openSettingsModal() {
   updateDiagnostics();
   backdrop.classList.add("open");
   if (settingsModal) settingsModal.classList.add("open");
+}
+
+/* ============================================================================
+   6B. USER METER-MONITORING SHORTCUTS (O(1) LOOKUP + ZERO-CHURN DIFFING)
+   ============================================================================ */
+function isBayPinned(bayId) {
+  if (!bayId) return false;
+  const key = String(bayId).trim().toUpperCase();
+  for (let i = 0; i < state.shortcuts.length; i++) {
+    if (state.shortcuts[i].id === key) return true;
+  }
+  return false;
+}
+
+function updateSheetPinButton(bay) {
+  const btn = document.getElementById("sheetPinBtn");
+  if (!btn || !bay) return;
+  const pinned = isBayPinned(bay.id);
+  const isZh = state.lang === "zh";
+  btn.classList.toggle("pinned", pinned);
+  btn.setAttribute("aria-pressed", pinned ? "true" : "false");
+  btn.textContent = pinned
+    ? isZh
+      ? "★ 已監察"
+      : "★ Watching"
+    : isZh
+    ? "☆ 監察"
+    : "☆ Watch";
+}
+
+function getShortcutShortStat(bay, cls, isZh) {
+  if (!bay || !cls) return "—";
+  if (cls.tier === "free") return isZh ? "空位" : "FREE";
+  if (cls.tier === "suspect") return isZh ? "空位?" : "FREE?";
+  if (cls.tier === "nopark") return isZh ? "禁泊" : "NO PK";
+  if (cls.tier === "offhours") return cls.pillText;
+  return cls.pillText || "—";
+}
+
+function renderShortcutChips(nowMs = Date.now(), hktNow = getHktParts(nowMs)) {
+  const container = document.getElementById("shortcutChips");
+  if (!container) return;
+
+  const list = state.shortcuts;
+  if (list.length === 0) {
+    if (state.lastShortcutSig !== "EMPTY") {
+      container.innerHTML = "";
+      state.lastShortcutSig = "EMPTY";
+    }
+    return;
+  }
+
+  const isZh = state.lang === "zh";
+  const opts = {
+    hktNow,
+    displayMode: state.displayMode,
+    waitWindow: state.waitWindow,
+    topupGrace: state.topupGrace,
+    index: state.index,
+    bayStats: state.bayStats,
+    lang: state.lang,
+  };
+
+  let sig = state.lang;
+  const rows = new Array(list.length);
+  for (let i = 0; i < list.length; i++) {
+    const sc = list[i];
+    const bay = state.index.byId.get(sc.id) || null;
+    const cls = bay ? classifyBay(bay, nowMs, opts) : null;
+    const tier = cls ? cls.tier : "unknown";
+    const stat = getShortcutShortStat(bay, cls, isZh);
+    const displayName = sc.label || sc.id;
+    sig += `|${sc.id}:${displayName}:${tier}:${stat}`;
+    rows[i] = { sc, tier, stat, displayName };
+  }
+
+  if (sig === state.lastShortcutSig) return;
+  state.lastShortcutSig = sig;
+
+  let html = "";
+  for (let i = 0; i < rows.length; i++) {
+    const { sc, tier, stat, displayName } = rows[i];
+    const dotCls =
+      tier === "free" || tier === "prime" || tier === "fresh" || tier === "topup" || tier === "suspect"
+        ? tier
+        : "off";
+    const extraCls =
+      tier === "free" || tier === "prime" || tier === "suspect" ? ` tier-${tier}` : "";
+    html +=
+      `<button type="button" class="chip shortcut-chip${extraCls}" data-sc-id="${escapeHtml(sc.id)}" title="${escapeHtml(sc.id)}">` +
+      `<span class="dot ${dotCls}"></span>` +
+      `<span class="sc-name">${escapeHtml(displayName)}</span>` +
+      `<span class="sc-stat">${escapeHtml(stat)}</span>` +
+      `</button>`;
+  }
+  container.innerHTML = html;
+}
+
+function jumpToShortcutBay(bayId) {
+  const key = String(bayId || "").trim().toUpperCase();
+  if (!key) return;
+  closeOverlays();
+  if (state.activeTab !== "map") setActiveTab("map");
+  const bay = state.index.byId.get(key);
+  if (bay) {
+    ensureBayVisibleInFilters(bay);
+    map.setView([bay.lat, bay.lng], 19, { animate: true });
+    const nowMs = Date.now();
+    openDetailSheet(bay, classifyBay(bay, nowMs, getClassifyOpts(nowMs)));
+    return;
+  }
+  const sc = state.shortcuts.find((s) => s.id === key);
+  if (sc && Number.isFinite(sc.lat) && Number.isFinite(sc.lng)) {
+    map.setView([sc.lat, sc.lng], 19, { animate: true });
+    showToast(
+      state.lang === "zh"
+        ? `已移至錶位 ${sc.id}（正在同步車位狀態）`
+        : `Centered on Bay ${sc.id} (syncing live status)`
+    );
+  } else {
+    showToast(
+      state.lang === "zh"
+        ? `現有數據中找不到錶位 ${key}`
+        : `Bay ${key} not found in current dataset`
+    );
+  }
+}
+
+function addShortcutEntry(bay, rawLabel = "") {
+  const isZh = state.lang === "zh";
+  const key = String(bay.id || "").trim().toUpperCase();
+  if (!key) return false;
+  if (isBayPinned(key)) {
+    showToast(isZh ? `錶位 ${key} 已在監察清單中` : `Bay ${key} is already monitored`);
+    return false;
+  }
+  if (state.shortcuts.length >= MAX_SHORTCUTS) {
+    showToast(
+      isZh
+        ? `最多可同時監察 ${MAX_SHORTCUTS} 個錶位`
+        : `Maximum ${MAX_SHORTCUTS} monitored shortcuts reached`
+    );
+    return false;
+  }
+  const label = String(rawLabel || "").trim().slice(0, 14);
+  state.shortcuts = sanitizeShortcuts([
+    ...state.shortcuts,
+    {
+      id: key,
+      label,
+      street: bay.street || "",
+      streetTc: bay.streetTc || "",
+      lat: bay.lat,
+      lng: bay.lng,
+    },
+  ]);
+  if (bay.status) {
+    state.shortcutPrevStatus.set(key, bay.status);
+  }
+  savePrefs();
+  state.lastShortcutSig = "";
+  renderShortcutChips();
+  if (shortcutModal && shortcutModal.classList.contains("open")) {
+    renderShortcutModalList();
+  }
+  if (state.selectedBayId && state.selectedBayId.toUpperCase() === key) {
+    updateSheetPinButton(bay);
+  }
+  const shownName = label ? `${label} (${key})` : key;
+  showToast(isZh ? `已加入監察：${shownName}` : `Now monitoring ${shownName}`);
+  return true;
+}
+
+function addShortcutByQuery(rawQuery, rawLabel = "") {
+  const isZh = state.lang === "zh";
+  const q = String(rawQuery || "").trim();
+  if (!q) return false;
+  const result = state.index.search(q);
+  if (!result || !result.bay) {
+    showToast(
+      isZh
+        ? `找不到「${q}」— 請輸入錶位編號（例：2729A）`
+        : `"${q}" not found — enter a bay or pole ID (e.g. 2729A)`
+    );
+    return false;
+  }
+  return addShortcutEntry(result.bay, rawLabel);
+}
+
+function removeShortcut(bayId) {
+  const key = String(bayId || "").trim().toUpperCase();
+  const prevLen = state.shortcuts.length;
+  state.shortcuts = state.shortcuts.filter((s) => s.id !== key);
+  if (state.shortcuts.length === prevLen) return;
+  state.shortcutPrevStatus.delete(key);
+  savePrefs();
+  state.lastShortcutSig = "";
+  renderShortcutChips();
+  if (shortcutModal && shortcutModal.classList.contains("open")) {
+    renderShortcutModalList();
+  }
+  if (state.selectedBayId && state.selectedBayId.toUpperCase() === key) {
+    const bay = state.index.byId.get(key);
+    if (bay) updateSheetPinButton(bay);
+  }
+  showToast(state.lang === "zh" ? `已移除監察：${key}` : `Removed ${key} from watch list`);
+}
+
+function togglePinBay(bay) {
+  if (!bay) return;
+  if (isBayPinned(bay.id)) {
+    removeShortcut(bay.id);
+  } else {
+    addShortcutEntry(bay, "");
+  }
+}
+
+function renderShortcutModalList() {
+  const listEl = document.getElementById("shortcutModalList");
+  if (!listEl) return;
+  const isZh = state.lang === "zh";
+  if (state.shortcuts.length === 0) {
+    listEl.innerHTML = `<div class="shortcut-empty">${
+      isZh
+        ? "未有監察錶位。輸入錶位編號，或在錶位詳情按「☆ 監察」即可快速加入。"
+        : "No monitored bays yet. Add a bay ID above or tap ☆ Watch inside any bay sheet."
+    }</div>`;
+    return;
+  }
+  const nowMs = Date.now();
+  const opts = getClassifyOpts(nowMs);
+  listEl.innerHTML = state.shortcuts
+    .map((sc) => {
+      const bay = state.index.byId.get(sc.id) || null;
+      const cls = bay ? classifyBay(bay, nowMs, opts) : null;
+      const tier = cls ? cls.tier : "unknown";
+      const stat = getShortcutShortStat(bay, cls, isZh);
+      const title = sc.label ? `${sc.label} · ${sc.id}` : `${isZh ? "錶位" : "Bay"} ${sc.id}`;
+      const stName = isZh
+        ? (bay && bay.streetTc) || sc.streetTc || formatTitleCase((bay && bay.street) || sc.street)
+        : formatTitleCase((bay && bay.street) || sc.street) || sc.streetTc;
+      const badgeCls =
+        tier === "free"
+          ? "free"
+          : tier === "prime"
+          ? "prime"
+          : tier === "suspect"
+          ? "suspect"
+          : "muted";
+      return (
+        `<div class="shortcut-row">` +
+        `<div class="shortcut-row-info">` +
+        `<div class="shortcut-row-top">` +
+        `<span class="st-badge ${badgeCls}">${escapeHtml(stat)}</span>` +
+        `<span class="shortcut-row-title">${escapeHtml(title)}</span>` +
+        `</div>` +
+        `<div class="shortcut-row-sub">${escapeHtml(stName || sc.id)}</div>` +
+        `</div>` +
+        `<div class="shortcut-row-actions">` +
+        `<button type="button" class="redirect-btn" data-sc-show="${escapeHtml(sc.id)}">${isZh ? "查看" : "Show"}</button>` +
+        `<button type="button" class="shortcut-del-btn" data-sc-del="${escapeHtml(sc.id)}" aria-label="${isZh ? "移除" : "Remove"}">✕</button>` +
+        `</div>` +
+        `</div>`
+      );
+    })
+    .join("");
+}
+
+function openShortcutModal() {
+  detailSheet.classList.remove("open");
+  detailSheet.setAttribute("aria-hidden", "true");
+  if (settingsModal) settingsModal.classList.remove("open");
+  state.selectedBayId = null;
+  renderShortcutModalList();
+  backdrop.classList.add("open");
+  if (shortcutModal) shortcutModal.classList.add("open");
+  const inp = document.getElementById("shortcutBayInput");
+  if (inp) inp.focus();
+}
+
+function checkShortcutAlerts(nowMs) {
+  if (state.shortcuts.length === 0) return;
+  const alerts = evaluateShortcutAlerts(
+    state.shortcuts,
+    state.shortcutPrevStatus,
+    state.index,
+    nowMs,
+    getClassifyOpts(nowMs)
+  );
+  if (alerts.length === 0) return;
+  const first = alerts[0];
+  const isZh = state.lang === "zh";
+  const name = first.shortcut.label
+    ? `${first.shortcut.label} (${first.bay.id})`
+    : first.bay.id;
+  const extra =
+    alerts.length > 1
+      ? isZh
+        ? ` 等 ${alerts.length} 個錶位`
+        : ` (+${alerts.length - 1} more)`
+      : "";
+  showToast(
+    isZh
+      ? `監察提示：${name}${extra} 現有空位！`
+      : `Watch Alert: ${name}${extra} is now FREE!`
+  );
+}
+
+/* ============================================================================
+   6C. SIMPLE PARKING METER TIMER TAB (PAID COUNT + REMAINING TIME & TOP-UPS)
+   ============================================================================ */
+function setActiveTab(tab) {
+  const next = tab === "timer" ? "timer" : "map";
+  state.activeTab = next;
+  const isMap = next === "map";
+
+  const mapBtn = document.getElementById("tabMapBtn");
+  const timerBtn = document.getElementById("tabTimerBtn");
+  if (mapBtn) {
+    mapBtn.classList.toggle("active", isMap);
+    mapBtn.setAttribute("aria-selected", isMap ? "true" : "false");
+  }
+  if (timerBtn) {
+    timerBtn.classList.toggle("active", !isMap);
+    timerBtn.setAttribute("aria-selected", !isMap ? "true" : "false");
+  }
+
+  const filterStrip = document.getElementById("filterStrip");
+  const mapFab = document.getElementById("mapFabStack");
+  const bottomDock = document.getElementById("bottomDock");
+  const timerView = document.getElementById("timerView");
+  if (filterStrip) filterStrip.hidden = !isMap;
+  if (mapFab) mapFab.hidden = !isMap;
+  if (bottomDock) bottomDock.hidden = !isMap;
+  if (timerView) timerView.hidden = isMap;
+
+  if (!isMap) {
+    closeOverlays();
+    renderMeterTimer();
+  } else {
+    requestAnimationFrame(() => {
+      map.invalidateSize(false);
+      scheduleRender();
+    });
+  }
+}
+
+function formatTimerMinsLabel(mins, lang) {
+  const isZh = lang === "zh";
+  if (mins >= 60 && mins % 60 === 0) {
+    return isZh ? `${mins / 60}小時` : `${mins / 60}h`;
+  }
+  return formatDuration(mins, lang);
+}
+
+function updateTimerTabBadge(snap, isZh) {
+  const badge = document.getElementById("tabTimerBadge");
+  if (!badge) return;
+  if (snap.status === "idle") {
+    if (state.lastTimerBadgeSig !== "IDLE") {
+      badge.hidden = true;
+      badge.textContent = "";
+      state.lastTimerBadgeSig = "IDLE";
+    }
+    return;
+  }
+  const text =
+    snap.status === "expired"
+      ? isZh
+        ? "已到期"
+        : "EXP"
+      : `${snap.remainingMins}${isZh ? "分" : "m"}`;
+  const sig = `${snap.status}|${text}`;
+  if (sig === state.lastTimerBadgeSig) return;
+  state.lastTimerBadgeSig = sig;
+  badge.hidden = false;
+  badge.textContent = text;
+  badge.className = `tab-timer-badge${snap.status === "warning" ? " warning" : snap.status === "expired" ? " expired" : ""}`;
+}
+
+function renderMeterTimer(nowMs = Date.now()) {
+  const t = state.meterTimer;
+  const snap = getMeterTimerSnapshot(t, nowMs);
+  const isZh = state.lang === "zh";
+
+  updateTimerTabBadge(snap, isZh);
+
+  // Alert toast once at <= 10m remaining and once on expiry
+  if (snap.status === "warning" && !state.timerWarned10) {
+    state.timerWarned10 = true;
+    showToast(
+      isZh
+        ? `咪錶提示：尚餘約 ${snap.remainingMins} 分鐘到期`
+        : `Meter Alert: ~${snap.remainingMins}m left before expiry`
+    );
+  } else if (snap.status === "expired" && !state.timerWarned0) {
+    state.timerWarned0 = true;
+    showToast(isZh ? "咪錶計時已到期！請檢查入錶狀態" : "Parking meter time expired!");
+  }
+
+  // Only touch full Timer view DOM when Timer tab is visible (keeps Map tab 100% zero-overhead)
+  const timerView = document.getElementById("timerView");
+  if (!timerView || timerView.hidden) return;
+
+  const lcd = document.getElementById("timerLcdCard");
+  if (lcd) lcd.className = `timer-lcd-card status-${snap.status}`;
+
+  const bayTag = document.getElementById("timerBayTag");
+  if (bayTag) {
+    bayTag.textContent = t.bayId
+      ? t.bayLabel
+        ? `${isZh ? "錶位" : "Bay"} ${t.bayId} · ${t.bayLabel}`
+        : `${isZh ? "錶位" : "Bay"} ${t.bayId}`
+      : isZh
+      ? `自訂咪錶（${formatTimerMinsLabel(t.lpp, "zh")}錶）`
+      : `Custom Meter (${formatTimerMinsLabel(t.lpp, "en")} limit)`;
+  }
+
+  const pill = document.getElementById("timerStatusPill");
+  if (pill) {
+    pill.textContent =
+      snap.status === "idle"
+        ? isZh
+          ? "準備開錶"
+          : "Ready"
+        : snap.status === "running"
+        ? isZh
+          ? "計時中"
+          : "Running"
+        : snap.status === "warning"
+        ? isZh
+          ? "快到期"
+          : "Due Soon"
+        : isZh
+        ? "已到期"
+        : "Expired";
+  }
+
+  const clockEl = document.getElementById("timerCountdown");
+  if (clockEl) clockEl.textContent = snap.countdownText;
+
+  const minsEl = document.getElementById("timerMinsLeft");
+  if (minsEl) {
+    if (snap.status === "idle") {
+      minsEl.textContent = isZh ? "選擇時限並開始入錶計時" : "Pick meter limit and tap Start";
+    } else if (snap.status === "expired") {
+      minsEl.textContent = isZh
+        ? `已超時 ${snap.overdueMins} 分鐘`
+        : `Overdue by ${snap.overdueMins} min`;
+    } else {
+      minsEl.textContent = isZh
+        ? `尚餘 ${snap.remainingMins} 分鐘`
+        : `${snap.remainingMins} min left`;
+    }
+  }
+
+  const expEl = document.getElementById("timerExpiresAt");
+  if (expEl) {
+    if (t.active && t.expiresAt > 0) {
+      const p = getHktParts(t.expiresAt);
+      expEl.textContent = isZh
+        ? `到期 ${pad2(p.hour)}:${pad2(p.minute)} HKT`
+        : `Ends ${pad2(p.hour)}:${pad2(p.minute)} HKT`;
+    } else {
+      expEl.textContent = "";
+    }
+  }
+
+  const fillEl = document.getElementById("timerProgressFill");
+  if (fillEl) fillEl.style.width = `${snap.progressPct}%`;
+
+  const paidEl = document.getElementById("timerPaidCount");
+  if (paidEl) {
+    paidEl.textContent = isZh ? `${snap.paidCount} 次` : `${snap.paidCount}×`;
+  }
+
+  const leftEl = document.getElementById("timerTopupsLeft");
+  if (leftEl) {
+    leftEl.textContent = isZh ? `${snap.topupsLeft} 次` : `${snap.topupsLeft} left`;
+    leftEl.className = `timer-stat-val${snap.topupsLeft === 0 ? " warn" : " good"}`;
+  }
+
+  const addableEl = document.getElementById("timerAddableLeft");
+  if (addableEl) {
+    addableEl.textContent =
+      snap.addableMinsLeft > 0
+        ? formatTimerMinsLabel(snap.addableMinsLeft, state.lang)
+        : isZh
+        ? "0分"
+        : "0m";
+    addableEl.className = `timer-stat-val${snap.addableMinsLeft === 0 ? " warn" : ""}`;
+  }
+
+  // Sync LPP selector buttons
+  document.querySelectorAll("#timerLppRow .timer-seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", Number(btn.dataset.timerLpp) === t.lpp);
+  });
+
+  // Update quick-add labels for zh/en
+  document.querySelectorAll(".timer-quick-btn").forEach((btn) => {
+    const m = Number(btn.dataset.addMins);
+    btn.textContent = `+${formatTimerMinsLabel(m, state.lang)}`;
+  });
+
+  const payBtn = document.getElementById("timerPrimaryPayBtn");
+  if (payBtn) {
+    const stepLbl = formatTimerMinsLabel(t.lpp, state.lang);
+    if (!t.active) {
+      payBtn.className = "btn-primary timer-pay-btn";
+      payBtn.textContent = isZh ? `開始入錶（+${stepLbl}）` : `Start Meter (+${stepLbl})`;
+    } else if (snap.topupsLeft > 0) {
+      payBtn.className = "btn-primary timer-pay-btn topup";
+      payBtn.textContent = isZh
+        ? `＋ 再入錶 / 加時（+${stepLbl}）`
+        : `+ Top Up Meter (+${stepLbl})`;
+    } else {
+      payBtn.className = "btn-primary timer-pay-btn limit-hit";
+      payBtn.textContent = isZh
+        ? `已達遙距上限 · 手動再記（+${stepLbl}）`
+        : `Remote Cap Reached · Log (+${stepLbl})`;
+    }
+  }
+
+  const histCard = document.getElementById("timerHistoryCard");
+  const histList = document.getElementById("timerHistoryList");
+  const totalMeta = document.getElementById("timerTotalPaidMeta");
+  if (histCard && histList) {
+    if (!t.active || t.history.length === 0) {
+      histCard.hidden = true;
+      histList.innerHTML = "";
+    } else {
+      histCard.hidden = false;
+      if (totalMeta) {
+        const totLbl = formatTimerMinsLabel(snap.totalPaidMins, state.lang);
+        const capLbl = formatTimerMinsLabel(snap.maxTotalMins, state.lang);
+        totalMeta.textContent = isZh ? `累計 ${totLbl} / 上限 ${capLbl}` : `${totLbl} / ${capLbl} max`;
+      }
+      histList.innerHTML = t.history
+        .map((h, idx) => {
+          const p = getHktParts(h.at);
+          const tag =
+            idx === 0
+              ? isZh
+                ? "首次入錶"
+                : "Initial"
+              : isZh
+              ? `第 ${idx} 次加時`
+              : `Top-up #${idx}`;
+          return (
+            `<div class="timer-log-row">` +
+            `<span class="timer-log-idx">#${idx + 1} ${tag} · ${pad2(p.hour)}:${pad2(p.minute)}</span>` +
+            `<span class="timer-log-mins">+${formatTimerMinsLabel(h.mins, state.lang)}</span>` +
+            `</div>`
+          );
+        })
+        .join("");
+    }
+  }
+}
+
+function syncTimerInterval() {
+  if (state.timerTickId) {
+    clearInterval(state.timerTickId);
+    state.timerTickId = null;
+  }
+  if (state.meterTimer.active) {
+    state.timerTickId = setInterval(() => {
+      if (!document.hidden) renderMeterTimer(Date.now());
+    }, 1000);
+  }
+}
+
+function recordMeterPay(addMins) {
+  const nowMs = Date.now();
+  const next = addMeterPayment(state.meterTimer, addMins, nowMs);
+  state.meterTimer = next;
+  state.timerWarned10 = false;
+  state.timerWarned0 = false;
+  savePrefs();
+  syncTimerInterval();
+  renderMeterTimer(nowMs);
+  const isZh = state.lang === "zh";
+  const snap = getMeterTimerSnapshot(next, nowMs);
+  const stepLbl = formatTimerMinsLabel(addMins, state.lang);
+  showToast(
+    isZh
+      ? `已記錄入錶 +${stepLbl}（已入 ${snap.paidCount} 次 · 尚可加時 ${snap.topupsLeft} 次）`
+      : `Logged +${stepLbl} (Paid ${snap.paidCount}× · ${snap.topupsLeft} top-up left)`
+  );
+}
+
+function resetMeterTimer() {
+  state.meterTimer = sanitizeMeterTimer({ lpp: state.meterTimer.lpp });
+  state.timerWarned10 = false;
+  state.timerWarned0 = false;
+  savePrefs();
+  syncTimerInterval();
+  renderMeterTimer();
+  showToast(state.lang === "zh" ? "已重設咪錶計時器" : "Meter timer reset");
+}
+
+function startTimerForBay(bay) {
+  if (!bay) return;
+  const lpp = [30, 60, 120].includes(Number(bay.lpp)) ? Number(bay.lpp) : 120;
+  const label = state.lang === "zh" ? bay.streetTc || formatTitleCase(bay.street) : formatTitleCase(bay.street);
+  state.meterTimer = sanitizeMeterTimer({
+    ...state.meterTimer,
+    bayId: bay.id,
+    bayLabel: label,
+    lpp,
+  });
+  savePrefs();
+  setActiveTab("timer");
+  renderMeterTimer();
+  showToast(
+    state.lang === "zh"
+      ? `已載入錶位 ${bay.id}（${formatTimerMinsLabel(lpp, "zh")}錶），按「開始入錶」即計時`
+      : `Loaded Bay ${bay.id} (${formatTimerMinsLabel(lpp, "en")} limit) — tap Start Meter`
+  );
 }
 
 let toastTimer = null;
@@ -1781,15 +2488,79 @@ onId("baySearchForm", "submit", (e) => {
   if (inp) jumpToQuery(inp.value);
 });
 
-onId("jumpHvBtn", "click", () => {
-  closeOverlays();
-  map.setView([22.2736, 114.1842], 17, { animate: true });
-  showToast(
-    state.lang === "zh"
-      ? "已跳至跑馬地／銅鑼灣"
-      : "Centered on Happy Valley / Causeway Bay"
-  );
+// 2-Tab Switcher (Map <-> Simple Parking Meter Timer)
+onId("tabMapBtn", "click", () => setActiveTab("map"));
+onId("tabTimerBtn", "click", () => setActiveTab("timer"));
+
+// Monitored Meter Shortcuts (Add, Jump, Remove, Detail Sheet Pin & Quick Timer)
+onId("addShortcutBtn", "click", openShortcutModal);
+onId("closeShortcutModalBtn", "click", closeOverlays);
+
+onId("shortcutAddForm", "submit", (e) => {
+  e.preventDefault();
+  const bayInp = document.getElementById("shortcutBayInput");
+  const lblInp = document.getElementById("shortcutLabelInput");
+  if (!bayInp) return;
+  if (addShortcutByQuery(bayInp.value, lblInp ? lblInp.value : "")) {
+    bayInp.value = "";
+    if (lblInp) lblInp.value = "";
+  }
 });
+
+onId("shortcutChips", "click", (e) => {
+  const btn = e.target.closest(".shortcut-chip");
+  if (btn && btn.dataset.scId) {
+    jumpToShortcutBay(btn.dataset.scId);
+  }
+});
+
+onId("shortcutModalList", "click", (e) => {
+  const showBtn = e.target.closest("[data-sc-show]");
+  if (showBtn && showBtn.dataset.scShow) {
+    jumpToShortcutBay(showBtn.dataset.scShow);
+    return;
+  }
+  const delBtn = e.target.closest("[data-sc-del]");
+  if (delBtn && delBtn.dataset.scDel) {
+    removeShortcut(delBtn.dataset.scDel);
+  }
+});
+
+onId("sheetPinBtn", "click", () => {
+  if (!state.selectedBayId) return;
+  const bay = state.index.byId.get(state.selectedBayId.toUpperCase());
+  if (bay) togglePinBay(bay);
+});
+
+onId("sheetTimerBtn", "click", () => {
+  if (!state.selectedBayId) return;
+  const bay = state.index.byId.get(state.selectedBayId.toUpperCase());
+  if (bay) startTimerForBay(bay);
+});
+
+// Simple Parking Meter Timer Tab Controls
+onId("timerLppRow", "click", (e) => {
+  const btn = e.target.closest("[data-timer-lpp]");
+  if (!btn) return;
+  const nextLpp = Number(btn.dataset.timerLpp);
+  if (![30, 60, 120].includes(nextLpp)) return;
+  state.meterTimer = sanitizeMeterTimer({ ...state.meterTimer, lpp: nextLpp });
+  savePrefs();
+  renderMeterTimer();
+});
+
+onId("timerPrimaryPayBtn", "click", () => {
+  recordMeterPay(state.meterTimer.lpp || 120);
+});
+
+document.querySelectorAll(".timer-quick-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const addMins = Number(btn.dataset.addMins);
+    if (addMins > 0) recordMeterPay(addMins);
+  });
+});
+
+onId("timerResetBtn", "click", resetMeterTimer);
 
 onId("jump568Btn", "click", () => {
   map.setView([22.268132, 114.130187], 19, { animate: true });
@@ -1853,7 +2624,7 @@ if (backdrop) backdrop.addEventListener("click", closeOverlays);
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     closeOverlays();
-  } else if (e.key === "/" && document.activeElement?.tagName !== "INPUT") {
+  } else if (e.key === "/" && state.activeTab === "map" && document.activeElement?.tagName !== "INPUT") {
     e.preventDefault();
     const inp = document.getElementById("baySearchInput");
     if (inp) inp.focus();
@@ -2008,8 +2779,11 @@ window.addEventListener("online", () => {
 });
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && (state.demoMode || (state.refreshSec > 0 && Date.now() - state.lastUpdatedMs >= Math.max(30000, (state.refreshSec - 5) * 1000)))) {
-    loadData(true);
+  if (!document.hidden) {
+    if (state.meterTimer.active) renderMeterTimer(Date.now());
+    if (state.demoMode || (state.refreshSec > 0 && Date.now() - state.lastUpdatedMs >= Math.max(30000, (state.refreshSec - 5) * 1000))) {
+      loadData(true);
+    }
   }
 });
 
@@ -2017,30 +2791,39 @@ applyLanguage(state.lang);
 updateClock();
 setInterval(updateClock, 30000);
 restartAutoRefreshTimer();
+syncTimerInterval();
 
 // Expose read-only diagnostic hook for automated testing
-window.__PARKING_EASY_DEBUG__ = () => ({
-  lang: state.lang,
-  demoMode: state.demoMode,
-  totalIndexedBays: state.index.bays.length,
-  gridCells: state.index.cells.size,
-  renderMode: activeRenderMode,
-  bayMarkersMounted: bayMarkerPool.size,
-  groupMarkersMounted: groupMarkerPool.size,
-  zoom: map.getZoom(),
-  waitWindow: state.waitWindow,
-  displayMode: state.displayMode,
-  topupGrace: state.topupGrace,
-  hideTopup: state.hideTopup,
-  refreshSec: state.refreshSec,
-  feedUpdatedAt: state.feedUpdatedAt,
-  lastUpdatedMs: state.lastUpdatedMs,
-  netlifyApiStatus: state.netlifyApiStatus,
-  dataSourceLabel: getDataSourceLabel(),
-  bayStatsLoaded: Boolean(state.bayStats),
-  bayStatsCount: state.bayStats ? Object.keys(state.bayStats).length : 0,
-  suspectCount: state.lastSuspectCount,
-});
+window.__PARKING_EASY_DEBUG__ = () => {
+  const snap = getMeterTimerSnapshot(state.meterTimer, Date.now());
+  return {
+    lang: state.lang,
+    activeTab: state.activeTab,
+    demoMode: state.demoMode,
+    totalIndexedBays: state.index.bays.length,
+    gridCells: state.index.cells.size,
+    renderMode: activeRenderMode,
+    bayMarkersMounted: bayMarkerPool.size,
+    groupMarkersMounted: groupMarkerPool.size,
+    zoom: map.getZoom(),
+    waitWindow: state.waitWindow,
+    displayMode: state.displayMode,
+    topupGrace: state.topupGrace,
+    hideTopup: state.hideTopup,
+    refreshSec: state.refreshSec,
+    feedUpdatedAt: state.feedUpdatedAt,
+    lastUpdatedMs: state.lastUpdatedMs,
+    netlifyApiStatus: state.netlifyApiStatus,
+    dataSourceLabel: getDataSourceLabel(),
+    bayStatsLoaded: Boolean(state.bayStats),
+    bayStatsCount: state.bayStats ? Object.keys(state.bayStats).length : 0,
+    suspectCount: state.lastSuspectCount,
+    shortcutsCount: state.shortcuts.length,
+    meterTimerActive: state.meterTimer.active,
+    meterTimerPaidCount: snap.paidCount,
+    meterTimerTopupsLeft: snap.topupsLeft,
+  };
+};
 
 // Optional silent GPS centering if user chose "My GPS Location" as startup area
 if (state.startArea === "gps" && navigator.geolocation) {

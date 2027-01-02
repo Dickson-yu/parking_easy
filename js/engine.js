@@ -1323,6 +1323,202 @@ export function findNearbyAlternatives(index, originLat, originLng, nowMs, opts 
 }
 
 /* ============================================================================
+   6D. USER METER-MONITORING SHORTCUTS (SANITIZE & FREE-SPOT ALERT ENGINE)
+   ============================================================================ */
+export const MAX_SHORTCUTS = 12;
+
+export function sanitizeShortcuts(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (let i = 0; i < list.length && out.length < MAX_SHORTCUTS; i++) {
+    const item = list[i];
+    if (!item || typeof item !== "object") continue;
+    const rawId = typeof item.id === "string" ? item.id.trim().toUpperCase() : "";
+    if (!rawId || rawId.length > 16 || seen.has(rawId)) continue;
+    seen.add(rawId);
+    const label = typeof item.label === "string" ? item.label.trim().slice(0, 14) : "";
+    const street = typeof item.street === "string" ? item.street.trim().slice(0, 64) : "";
+    const streetTc = typeof item.streetTc === "string" ? item.streetTc.trim().slice(0, 32) : "";
+    const lat = Number.isFinite(item.lat) ? item.lat : null;
+    const lng = Number.isFinite(item.lng) ? item.lng : null;
+    out.push({ id: rawId, label, street, streetTc, lat, lng });
+  }
+  return out;
+}
+
+/**
+ * Checks monitored shortcuts for genuine Occupied -> Vacant transitions.
+ * Stuck-vacant / suspect sensors (tier === "suspect") are explicitly suppressed
+ * so users never receive false-alarm free-spot notifications.
+ */
+export function evaluateShortcutAlerts(shortcuts, prevStatusMap, index, nowMs, opts = {}) {
+  const alerts = [];
+  if (!Array.isArray(shortcuts) || shortcuts.length === 0 || !prevStatusMap || !index) {
+    return alerts;
+  }
+  const hktNow = opts.hktNow || getHktParts(nowMs);
+  const clsOpts = { ...opts, hktNow, index };
+  for (let i = 0; i < shortcuts.length; i++) {
+    const sc = shortcuts[i];
+    const bay = index.byId.get(sc.id);
+    if (!bay) continue;
+    const prev = prevStatusMap.get(sc.id);
+    const cur = bay.status;
+    if (prev === "O" && cur === "V") {
+      const cls = classifyBay(bay, nowMs, clsOpts);
+      if (cls.tier === "free") {
+        alerts.push({ shortcut: sc, bay, cls });
+      }
+    }
+    prevStatusMap.set(sc.id, cur);
+  }
+  return alerts;
+}
+
+/* ============================================================================
+   6E. PARKING METER PAYMENT TIMER ENGINE (HK LPP + REMOTE TOP-UP TRACKING)
+   ============================================================================ */
+export const DEFAULT_METER_TIMER = Object.freeze({
+  active: false,
+  bayId: "",
+  bayLabel: "",
+  lpp: 120, // 30 | 60 | 120 minutes
+  maxTopups: 1, // HK HKeMeter standard: 1 initial payment + 1 remote top-up
+  startedAt: 0,
+  expiresAt: 0,
+  paidCount: 0,
+  totalPaidMins: 0,
+  history: [], // [{ at: epochMs, mins: number }]
+});
+
+export function sanitizeMeterTimer(raw) {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_METER_TIMER, history: [] };
+  }
+  const lpp = [30, 60, 120].includes(Number(raw.lpp)) ? Number(raw.lpp) : 120;
+  const maxTopups = Number.isInteger(raw.maxTopups) && raw.maxTopups >= 0 && raw.maxTopups <= 5
+    ? raw.maxTopups
+    : 1;
+  const active = Boolean(raw.active) && Number.isFinite(raw.expiresAt) && raw.expiresAt > 0;
+  const paidCount = active && Number.isInteger(raw.paidCount) && raw.paidCount >= 0 ? raw.paidCount : 0;
+  const totalPaidMins = active && Number.isFinite(raw.totalPaidMins) && raw.totalPaidMins >= 0 ? Math.round(raw.totalPaidMins) : 0;
+  const startedAt = active && Number.isFinite(raw.startedAt) && raw.startedAt > 0 ? raw.startedAt : 0;
+  const expiresAt = active ? raw.expiresAt : 0;
+  const bayId = typeof raw.bayId === "string" ? raw.bayId.trim().toUpperCase().slice(0, 16) : "";
+  const bayLabel = typeof raw.bayLabel === "string" ? raw.bayLabel.trim().slice(0, 48) : "";
+  const history = active && Array.isArray(raw.history)
+    ? raw.history
+        .filter((h) => h && Number.isFinite(h.at) && Number.isFinite(h.mins) && h.mins > 0)
+        .slice(-12)
+        .map((h) => ({ at: h.at, mins: Math.round(h.mins) }))
+    : [];
+  return {
+    active,
+    bayId,
+    bayLabel,
+    lpp,
+    maxTopups,
+    startedAt,
+    expiresAt,
+    paidCount,
+    totalPaidMins,
+    history,
+  };
+}
+
+export function addMeterPayment(timer, addMins, nowMs) {
+  const cur = sanitizeMeterTimer(timer);
+  const mins = Math.max(15, Math.min(240, Math.round(Number(addMins) || cur.lpp)));
+  const baseTs = cur.active && cur.expiresAt > nowMs ? cur.expiresAt : nowMs;
+  const expiresAt = baseTs + mins * 60000;
+  const startedAt = cur.active && cur.startedAt > 0 ? cur.startedAt : nowMs;
+  const nextHistory = cur.history.concat({ at: nowMs, mins }).slice(-12);
+  return {
+    ...cur,
+    active: true,
+    startedAt,
+    expiresAt,
+    paidCount: cur.paidCount + 1,
+    totalPaidMins: cur.totalPaidMins + mins,
+    history: nextHistory,
+  };
+}
+
+export function getMeterTimerSnapshot(timer, nowMs) {
+  const t = sanitizeMeterTimer(timer);
+  const maxSessions = 1 + t.maxTopups;
+  const maxTotalMins = t.lpp * maxSessions;
+
+  if (!t.active) {
+    return {
+      status: "idle", // "idle" | "running" | "warning" | "expired"
+      remainingMs: 0,
+      remainingMins: 0,
+      overdueMs: 0,
+      overdueMins: 0,
+      countdownText: "00:00",
+      paidCount: 0,
+      topupsUsed: 0,
+      topupsLeft: t.maxTopups,
+      maxSessions,
+      sessionsLeft: maxSessions,
+      totalPaidMins: 0,
+      maxTotalMins,
+      addableMinsLeft: maxTotalMins,
+      progressPct: 0,
+    };
+  }
+
+  const diffMs = t.expiresAt - nowMs;
+  const remainingMs = Math.max(0, diffMs);
+  const overdueMs = diffMs < 0 ? -diffMs : 0;
+  const remainingMins = remainingMs > 0 ? Math.ceil(remainingMs / 60000) : 0;
+  const overdueMins = overdueMs > 0 ? Math.floor(overdueMs / 60000) : 0;
+
+  const totalSec = Math.ceil(remainingMs / 1000);
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const countdownText =
+    hrs > 0
+      ? `${pad2(hrs)}:${pad2(mins)}:${pad2(secs)}`
+      : `${pad2(mins)}:${pad2(secs)}`;
+
+  const topupsUsed = Math.max(0, t.paidCount - 1);
+  const topupsLeft = Math.max(0, t.maxTopups - topupsUsed);
+  const sessionsLeft = Math.max(0, maxSessions - t.paidCount);
+  const addableMinsLeft = Math.max(0, maxTotalMins - t.totalPaidMins);
+
+  let status = "running";
+  if (remainingMs <= 0) status = "expired";
+  else if (remainingMs <= 10 * 60000) status = "warning";
+
+  const spanMs = Math.max(60000, t.expiresAt - (t.startedAt || (t.expiresAt - t.lpp * 60000)));
+  const progressPct = remainingMs <= 0 ? 0 : Math.min(100, Math.max(0, Math.round((remainingMs / spanMs) * 100)));
+
+  return {
+    status,
+    remainingMs,
+    remainingMins,
+    overdueMs,
+    overdueMins,
+    countdownText,
+    paidCount: t.paidCount,
+    topupsUsed,
+    topupsLeft,
+    maxSessions,
+    sessionsLeft,
+    totalPaidMins: t.totalPaidMins,
+    maxTotalMins,
+    addableMinsLeft,
+    progressPct,
+  };
+}
+
+
+
+/* ============================================================================
    7. MULTI-ZOOM AGGREGATION (STREET LEVEL Z15-16 & DISTRICT LEVEL Z12-14)
    ============================================================================ */
 export function aggregateGroups(classifiedItems, mode = "street") {

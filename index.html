@@ -21,7 +21,7 @@
     crossorigin=""
   ></script>
 
-  <link rel="stylesheet" href="./styles.css?v=20270102zh" />
+  <link rel="stylesheet" href="./styles.css?v=20270102sc" />
 </head>
 <body>
   <div id="app">
@@ -63,14 +63,26 @@
         </div>
       </div>
 
+      <!-- 2-Tab Switcher: Map vs Simple Meter Timer -->
+      <nav class="tab-bar" role="tablist" aria-label="主要頁面">
+        <button id="tabMapBtn" class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="map">
+          <span data-i18n="tabMap">地圖</span>
+        </button>
+        <button id="tabTimerBtn" class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="timer">
+          <span data-i18n="tabTimer">咪錶計時</span>
+          <span id="tabTimerBadge" class="tab-timer-badge" hidden></span>
+        </button>
+      </nav>
+
       <!-- Horizontal Filter Pills -->
-      <div class="filter-strip" role="toolbar" aria-label="咪錶篩選">
+      <div id="filterStrip" class="filter-strip" role="toolbar" aria-label="咪錶篩選">
         <form id="baySearchForm" class="bay-search-form" autocomplete="off">
           <input id="baySearchInput" class="bay-search-input" type="text" placeholder="錶位 / 街道" aria-label="搜尋錶位編號、燈柱或街名" />
           <button id="baySearchGoBtn" class="bay-search-go" type="submit" data-i18n="searchGo">搜尋</button>
         </form>
 
-        <button id="jumpHvBtn" class="chip" type="button" data-i18n="jumpHv" title="跳至跑馬地／銅鑼灣">跑馬地</button>
+        <button id="addShortcutBtn" class="chip add-shortcut-chip" type="button" data-i18n="addShortcut" title="新增或管理監察錶位捷徑">＋ 監察</button>
+        <div id="shortcutChips" class="shortcut-chips" role="group" aria-label="監察錶位捷徑"></div>
         <button id="jump568Btn" class="chip" type="button" title="跳至 568 號柱（羅富國徑／沙宣道）">568A/B</button>
         <button id="bestNearbyBtn" class="chip best-nearby-chip" type="button" data-i18n="bestNearby" title="尋找附近最佳空位或快到期錶位">★ 附近最佳</button>
 
@@ -92,8 +104,81 @@
       </div>
     </header>
 
+    <!-- Simple Parking Meter Timer Tab -->
+    <main id="timerView" class="timer-view" role="tabpanel" aria-labelledby="tabTimerBtn" hidden>
+      <div class="timer-container">
+        <!-- Authentic Simple HK Meter LCD Card -->
+        <section id="timerLcdCard" class="timer-lcd-card status-idle">
+          <div class="timer-lcd-top">
+            <span id="timerBayTag" class="timer-bay-tag">自訂咪錶</span>
+            <span id="timerStatusPill" class="timer-status-pill">準備開錶</span>
+          </div>
+          <div id="timerCountdown" class="timer-lcd-clock">00:00</div>
+          <div class="timer-lcd-sub">
+            <span id="timerMinsLeft">選擇時限並開始計時</span>
+            <span id="timerExpiresAt" class="timer-expires"></span>
+          </div>
+          <div class="timer-progress-track" aria-hidden="true">
+            <div id="timerProgressFill" class="timer-progress-fill" style="width:0%"></div>
+          </div>
+        </section>
+
+        <!-- Paid Count & Remaining Top-Ups Summary -->
+        <section class="timer-stats-grid" aria-label="入錶次數統計">
+          <div class="timer-stat-box">
+            <div class="timer-stat-lbl" data-i18n="timerPaidLbl">已入錶</div>
+            <div id="timerPaidCount" class="timer-stat-val">0 次</div>
+          </div>
+          <div class="timer-stat-box">
+            <div class="timer-stat-lbl" data-i18n="timerLeftLbl">尚可加時</div>
+            <div id="timerTopupsLeft" class="timer-stat-val">1 次</div>
+          </div>
+          <div class="timer-stat-box">
+            <div class="timer-stat-lbl" data-i18n="timerAddableLbl">尚可加時間</div>
+            <div id="timerAddableLeft" class="timer-stat-val">4小時</div>
+          </div>
+        </section>
+
+        <!-- Simple Meter Controls -->
+        <section class="timer-controls-card">
+          <div class="timer-control-row">
+            <span class="timer-ctrl-label" data-i18n="timerLimitLbl">咪錶時限</span>
+            <div id="timerLppRow" class="timer-seg-group" role="group" aria-label="咪錶時限">
+              <button class="timer-seg-btn" data-timer-lpp="30" type="button" data-i18n="lpp30">30分</button>
+              <button class="timer-seg-btn" data-timer-lpp="60" type="button" data-i18n="lpp60">1小時</button>
+              <button class="timer-seg-btn active" data-timer-lpp="120" type="button" data-i18n="lpp120">2小時</button>
+            </div>
+          </div>
+
+          <button id="timerPrimaryPayBtn" class="btn-primary timer-pay-btn" type="button">
+            開始入錶（+2小時）
+          </button>
+
+          <div class="timer-quick-row">
+            <button class="timer-quick-btn" data-add-mins="15" type="button">+15分</button>
+            <button class="timer-quick-btn" data-add-mins="30" type="button">+30分</button>
+            <button class="timer-quick-btn" data-add-mins="60" type="button">+1小時</button>
+            <button id="timerResetBtn" class="timer-reset-btn" type="button" data-i18n="timerReset">重設</button>
+          </div>
+
+          <div id="timerRuleNote" class="timer-rule-note" data-i18n="timerRuleNote">
+            香港 HKeMeter 規則：首次入錶後可遙距加時 1 次（最長連續 2 個時段）。
+          </div>
+        </section>
+
+        <!-- Compact Payment History -->
+        <section id="timerHistoryCard" class="timer-history-card" hidden>
+          <div class="timer-history-head">
+            <span data-i18n="timerLogTitle">今次入錶紀錄</span>
+            <span id="timerTotalPaidMeta" class="timer-history-meta"></span>
+          </div>
+          <div id="timerHistoryList" class="timer-history-list"></div>
+        </section>
+      </div>
+    </main>
+
     <!-- Map Utility Stack (GPS Locate Me + Zoom Out/In) -->
-    <div class="map-fab-stack">
+    <div id="mapFabStack" class="map-fab-stack">
       <button id="locateBtn" class="fab" type="button" aria-label="GPS 定位" title="GPS 定位">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="3"></circle>
@@ -106,7 +191,7 @@
     </div>
 
     <!-- Bottom Tunable Wait-Time Dock -->
-    <section class="bottom-dock" aria-label="快到期提示範圍及統計">
+    <section id="bottomDock" class="bottom-dock" aria-label="快到期提示範圍及統計">
       <div class="dock-summary">
         <div class="kpi-row">
           <span class="kpi"><span class="dot free"></span><strong id="cntFree">0</strong> <span data-i18n="kpiFree">空位</span></span>
@@ -207,6 +292,8 @@
       <div id="sheetLastUpdated" class="sheet-updated">最後更新：—</div>
 
       <div class="sheet-actions">
+        <button id="sheetPinBtn" class="btn-pin" type="button" aria-pressed="false">☆ 監察</button>
+        <button id="sheetTimerBtn" class="btn-pin btn-timer-shortcut" type="button" data-i18n="sheetStartTimer">⏱ 計時</button>
         <a id="sheetNavLink" class="btn-primary" href="https://www.google.com/maps" target="_blank" rel="noopener noreferrer" data-i18n="navGmaps">
           Google Maps 導航
         </a>
@@ -297,9 +384,31 @@
       </button>
     </div>
 
+    <!-- Meter Monitor Shortcuts Modal -->
+    <div id="shortcutModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="shortcutModalHeading">
+      <div class="settings-header">
+        <h3 id="shortcutModalHeading" data-i18n="shortcutModalTitle">監察錶位捷徑</h3>
+        <button id="closeShortcutModalBtn" class="icon-btn" type="button" aria-label="關閉">✕</button>
+      </div>
+
+      <form id="shortcutAddForm" class="shortcut-form" autocomplete="off">
+        <div class="shortcut-input-row">
+          <input id="shortcutBayInput" class="shortcut-input mono" type="text" placeholder="錶位 / 燈柱（例：2729A）" aria-label="錶位或燈柱編號" required />
+          <input id="shortcutLabelInput" class="shortcut-input" type="text" maxlength="14" placeholder="別名（選填，例：公司）" aria-label="自訂捷徑別名" />
+        </div>
+        <button id="shortcutSaveBtn" class="btn-primary shortcut-add-btn" type="submit" data-i18n="shortcutAddBtn">＋ 新增監察捷徑</button>
+      </form>
+
+      <div id="shortcutModalHint" class="shortcut-modal-hint" data-i18n="shortcutModalHint">
+        捷徑會於上方即時顯示空位／快到期狀態，有空位時自動提示。
+      </div>
+
+      <div id="shortcutModalList" class="shortcut-modal-list"></div>
+    </div>
+
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </div>
 
-  <script type="module" src="./js/app.js?v=20270102zh"></script>
+  <script type="module" src="./js/app.js?v=20270102sc"></script>
 </body>
 </html>
