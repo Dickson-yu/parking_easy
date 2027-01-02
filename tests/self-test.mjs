@@ -1397,21 +1397,37 @@ await test("Search Disambiguation: exact matches jump directly, typos/non-exact 
   // Exact Bay ID -> direct jump (needsModal === false)
   const bayHits = searchPlacesFuzzy("2729A", opts);
   assert.equal(isExactSearchMatch("2729A", bayHits[0]), true);
-  const bayD = buildSearchDisambiguation("2729A", bayHits, { originLat: 22.2736, originLng: 114.1842, hkStreets });
+  const bayD = buildSearchDisambiguation("2729A", bayHits, {
+    originLat: 22.2736, originLng: 114.1842, hkStreets, carparks: REAL_HK_DEMO_CARPARKS,
+  });
   assert.equal(bayD.isExact, true);
   assert.equal(bayD.needsModal, false);
 
-  // Homophone typo "樂富國徑" -> needsModal === true with distance & fuzzy reason
+  // Exact road "黃泥涌道" -> opens modal offering the road + nearby car park!
+  const roadHits = searchPlacesFuzzy("黃泥涌道", opts);
+  const roadD = buildSearchDisambiguation("黃泥涌道", roadHits, {
+    originLat: 22.2736, originLng: 114.1842, hkStreets, carparks: REAL_HK_DEMO_CARPARKS, limit: 6,
+  });
+  assert.equal(roadD.needsModal, true, "Road search should offer nearby car parks in modal");
+  assert.equal(roadD.hasNearbyOption, true);
+  assert.ok(roadD.candidates.some((c) => c.matchReason === "nearby_carpark"), "Should include nearby car park for 黃泥涌道");
+
+  // Homophone typo "樂富國徑" -> needsModal === true with distance, fuzzy reason & nearby car park
   const typoHits = searchPlacesFuzzy("樂富國徑", opts);
   assert.equal(isExactSearchMatch("樂富國徑", typoHits[0]), false);
-  const typoD = buildSearchDisambiguation("樂富國徑", typoHits, { originLat: 22.2736, originLng: 114.1842, hkStreets });
+  const typoD = buildSearchDisambiguation("樂富國徑", typoHits, {
+    originLat: 22.2736, originLng: 114.1842, hkStreets, carparks: REAL_HK_DEMO_CARPARKS, limit: 6,
+  });
   assert.equal(typoD.needsModal, true);
   assert.equal(typoD.candidates[0].matchReason, "fuzzy");
   assert.ok(Number.isFinite(typoD.candidates[0].distMeters) && typoD.candidates[0].distMeters > 0);
+  assert.ok(typoD.candidates.some((c) => c.matchReason === "nearby_carpark"), "Should include nearby car park for 羅富國徑");
 
   // Landmark "教育路" -> appends nearby metered side streets (安康路 / 馬田路 / etc.)
   const kauHits = searchPlacesFuzzy("教育路", opts);
-  const kauD = buildSearchDisambiguation("教育路", kauHits, { originLat: 22.445, originLng: 114.03, hkStreets, limit: 5 });
+  const kauD = buildSearchDisambiguation("教育路", kauHits, {
+    originLat: 22.445, originLng: 114.03, hkStreets, carparks: REAL_HK_DEMO_CARPARKS, limit: 6,
+  });
   assert.ok(kauD.candidates.some((c) => c.matchReason === "nearby_meter"), "Should include nearby metered side streets for 教育路");
   assert.ok(kauD.candidates.length >= 2);
 });

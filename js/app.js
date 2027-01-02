@@ -31,7 +31,7 @@ import {
   sanitizeShortcuts,
   searchPlacesFuzzy,
   summarizeBayStats,
-} from "./engine.js?v=20270102dm";
+} from "./engine.js?v=20270102cp";
 
 /* ============================================================================
    1. CONSTANTS, HELPERS & INDEXEDDB PERSISTENT CACHE
@@ -51,8 +51,8 @@ const SPACE_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const OCC_CACHE_TTL_MS = 50 * 1000; // 50s (< 60s poll interval to eliminate TTL drift!)
 const CARPARK_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 const BAY_STATS_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-const BAY_STATS_URL = "./data/bay-stats.json?v=20270102dm";
-const HK_STREETS_URL = "./data/hk-streets.json?v=20270102dm";
+const BAY_STATS_URL = "./data/bay-stats.json?v=20270102cp";
+const HK_STREETS_URL = "./data/hk-streets.json?v=20270102cp";
 const PROXY_TIMEOUT_MS = 10000;
 const DIRECT_TIMEOUT_MS = 15000;
 const STREET_ZOOM_THRESHOLD = 17;
@@ -3428,20 +3428,28 @@ function openSearchConfirmModal(rawQuery, disambig, mode, onConfirm) {
   const listEl = document.getElementById("searchConfirmList");
 
   if (headingEl) {
-    headingEl.textContent = isZh ? `你係咪想搵「${rawQuery}」？` : `Did you mean "${rawQuery}"?`;
+    headingEl.textContent =
+      disambig.isExact && disambig.hasNearbyOption
+        ? isZh ? `要去「${rawQuery}」定附近停車場？` : `Go to "${rawQuery}" or nearby?`
+        : isZh ? `你係咪想搵「${rawQuery}」？` : `Did you mean "${rawQuery}"?`;
   }
   if (subEl) {
     const origin = getSearchRefOrigin();
     const refTxt = origin.isGps
       ? isZh ? "你目前 GPS 位置" : "your GPS location"
       : isZh ? "目前地圖中心" : "map center";
-    subEl.textContent = disambig.isExact
-      ? isZh
-        ? `有多個相近選擇（距離由${refTxt}起計），請先揀選：`
-        : `Multiple close matches (distance from ${refTxt}). Pick one:`
-      : isZh
-      ? `搵唔到完全相符名稱（距離由${refTxt}起計），請揀選最啱嘅地點：`
-      : `No exact match (distance from ${refTxt}). Pick the best match:`;
+    subEl.textContent =
+      disambig.isExact && disambig.hasNearbyOption
+        ? isZh
+          ? `已搵到目標位置，同時列出附近停車場／咪錶街（距離由${refTxt}起計）：`
+          : `Found your target plus nearby car parks / meter streets (from ${refTxt}):`
+        : disambig.isExact
+        ? isZh
+          ? `有多個相近選擇（距離由${refTxt}起計），請先揀選：`
+          : `Multiple close matches (distance from ${refTxt}). Pick one:`
+        : isZh
+        ? `搵唔到完全相符名稱（距離由${refTxt}起計），請揀選最啱嘅地點：`
+        : `No exact match (distance from ${refTxt}). Pick the best match:`;
   }
   if (goBtn) {
     goBtn.textContent =
@@ -3458,6 +3466,8 @@ function openSearchConfirmModal(rawQuery, disambig, mode, onConfirm) {
         const reasonTxt =
           item.matchReason === "exact"
             ? isZh ? "完全相符" : "Exact"
+            : item.matchReason === "nearby_carpark"
+            ? isZh ? "附近停車場" : "Nearby car park"
             : item.matchReason === "nearby_meter"
             ? isZh ? "附近咪錶街" : "Nearby meter"
             : isZh ? "相近字詞" : "Close match";
@@ -3608,7 +3618,8 @@ function bindSmartAutocomplete(inputId, suggestId, onSelect, mode = "map") {
         originLat: origin.lat,
         originLng: origin.lng,
         hkStreets: state.hkStreets,
-        limit: 5,
+        carparks: state.carparks,
+        limit: 6,
       });
       if (disambig.needsModal) {
         openSearchConfirmModal(q, disambig, mode, onSelect);

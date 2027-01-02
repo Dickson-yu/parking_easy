@@ -2352,9 +2352,10 @@ const SIMP_TO_TRAD_MAP = {
   湾: "灣", 铜: "銅", 锣: "鑼", 马: "馬", 观: "觀", 场: "場", 广: "廣", 医: "醫",
   东: "東", 龙: "龍", 岛: "島", 乐: "樂", 华: "華", 宝: "寶", 丰: "豐", 汇: "匯",
   阳: "陽", 云: "雲", 车: "車", 门: "門", 围: "圍", 区: "區", 时: "時", 丽: "麗",
-  玛: "瑪", 兰: "蘭", 桂: "桂", 环: "環", 钟: "鐘", 仔: "仔", 湾: "灣", 逻: "邏",
-  荟: "薈", 涌: "涌", 岗: "崗", 启: "啟", 德: "德", 业: "業", 街: "街", 道: "道",
+  玛: "瑪", 兰: "蘭", 桂: "桂", 环: "環", 钟: "鐘", 仔: "仔", 逻: "邏",
+  荟: "薈", 涌: "涌", 湧: "涌", 岗: "崗", 启: "啟", 德: "德", 业: "業", 街: "街", 道: "道",
   厦: "廈", 馆: "館", 园: "園", 庙: "廟", 桥: "橋", 头: "頭", 渔: "漁", 鱼: "魚",
+  裡: "里", 台: "臺", 邨: "村", 勘: "磡",
 };
 
 const ABBREV_MAP = {
@@ -2697,23 +2698,30 @@ export function isExactSearchMatch(rawQuery, item) {
  * so the disambiguation mini-map modal lets drivers compare & confirm before jumping.
  */
 export function buildSearchDisambiguation(rawQuery, candidates, opts = {}) {
-  const { originLat = null, originLng = null, hkStreets = [], limit = 5 } = opts;
+  const {
+    originLat = null,
+    originLng = null,
+    hkStreets = [],
+    carparks = [],
+    limit = 6,
+  } = opts;
   const list = Array.isArray(candidates) ? candidates : [];
   if (list.length === 0) {
-    return { needsModal: false, isExact: false, candidates: [] };
+    return { needsModal: false, isExact: false, hasNearbyOption: false, candidates: [] };
   }
 
   const top = list[0];
   const isExact = isExactSearchMatch(rawQuery, top);
+  const isBayOrPoleExact = isExact && (top.type === "bay" || top.type === "pole");
   const hasOrigin = Number.isFinite(originLat) && Number.isFinite(originLng);
 
   const enriched = [];
   const seen = new Set();
 
   const pushUnique = (item, matchReason) => {
-    if (!item || !Number.isFinite(item.lat) || !Number.isFinite(item.lng)) return;
+    if (!item || !Number.isFinite(item.lat) || !Number.isFinite(item.lng)) return false;
     const key = `${item.type}:${normalizeSearchText(item.titleTc || item.titleEn || "")}:${item.lat.toFixed(3)},${item.lng.toFixed(3)}`;
-    if (seen.has(key)) return;
+    if (seen.has(key)) return false;
     seen.add(key);
     const distMeters = hasOrigin
       ? Math.round(haversineMeters(originLat, originLng, item.lat, item.lng))
@@ -2725,17 +2733,75 @@ export function buildSearchDisambiguation(rawQuery, candidates, opts = {}) {
       walkMins: distMeters !== null ? Math.max(1, Math.round(distMeters / 75)) : null,
       driveMins: distMeters !== null ? Math.max(1, Math.round(distMeters / 400)) : null,
     });
+    return true;
   };
 
-  for (let i = 0; i < list.length && enriched.length < limit; i++) {
+  // Reserve room when top is a road/landmark so nearby carparks & side streets always appear
+  const primaryCap =
+    !isBayOrPoleExact && (top.type === "street" || top.type === "landmark" || top.type === "area")
+      ? Math.min(2, limit)
+      : limit;
+
+  for (let i = 0; i < list.length && enriched.length < primaryCap; i++) {
     const c = list[i];
     const reason = isExactSearchMatch(rawQuery, c) ? "exact" : "fuzzy";
     pushUnique(c, reason);
   }
 
+  let hasNearbyOption = false;
+
+  // For a road/landmark search, always offer up to 2 nearby open car parks within 600m
+  if (
+    !isBayOrPoleExact &&
+    (top.type === "street" || top.type === "landmark" || top.type === "area") &&
+    Array.isArray(carparks) &&
+    carparks.length > 0 &&
+    enriched.length < limit
+  ) {
+    const nearCps = [];
+    for (let i = 0; i < carparks.length; i++) {
+      const cp = carparks[i];
+      if (!cp || cp.openingStatus === "CLOSED") continue;
+      if (!Number.isFinite(cp.lat) || !Number.isFinite(cp.lng)) continue;
+      const d = haversineMeters(top.lat, top.lng, cp.lat, cp.lng);
+      if (d <= 600) {
+        nearCps.push({ cp, d: Math.round(d) });
+      }
+    }
+    nearCps.sort((a, b) => a.d - b.d);
+    for (let i = 0; i < Math.min(2, nearCps.length) && enriched.length < limit; i++) {
+      const { cp, d } = nearCps[i];
+      const vacTc = cp.vacancy > 0 ? `空位 ${cp.vacancy}` : cp.vacancy === 0 ? "已滿" : "空位未提供";
+      const vacEn = cp.vacancy > 0 ? `${cp.vacancy} free` : cp.vacancy === 0 ? "Full" : "Vacancy N/A";
+      const rateTc = cp.hourlyRate > 0 ? ` · $${cp.hourlyRate}/小時` : "";
+      const rateEn = cp.hourlyRate > 0 ? ` · $${cp.hourlyRate}/hr` : "";
+      const added = pushUnique(
+        {
+          type: "carpark",
+          score: 65 - i,
+          titleTc: cp.nameTc || cp.nameEn,
+          titleEn: cp.nameEn || cp.nameTc,
+          subTc: `距目標 ${d}m · ${vacTc}${rateTc}`,
+          subEn: `${d}m away · ${vacEn}${rateEn}`,
+          lat: cp.lat,
+          lng: cp.lng,
+          carpark: cp,
+        },
+        "nearby_carpark"
+      );
+      if (added) hasNearbyOption = true;
+    }
+  }
+
   // If top match is a landmark/commercial road (often no meters directly on it, e.g. 教育路),
   // append closest metered side streets within 450m from hkStreets so user can pick a meter street directly.
-  if (top && top.type === "landmark" && Array.isArray(hkStreets) && hkStreets.length > 0 && enriched.length < limit) {
+  if (
+    top &&
+    top.type === "landmark" &&
+    Array.isArray(hkStreets) &&
+    hkStreets.length > 0 &&
+    enriched.length < limit
+  ) {
     const nearby = [];
     for (let i = 0; i < hkStreets.length; i++) {
       const row = hkStreets[i];
@@ -2749,7 +2815,7 @@ export function buildSearchDisambiguation(rawQuery, candidates, opts = {}) {
     for (let i = 0; i < nearby.length && enriched.length < limit; i++) {
       const { row, d } = nearby[i];
       const n = row[6] || 0;
-      pushUnique(
+      const added = pushUnique(
         {
           type: "street",
           score: 60 - i,
@@ -2762,13 +2828,25 @@ export function buildSearchDisambiguation(rawQuery, candidates, opts = {}) {
         },
         "nearby_meter"
       );
+      if (added) hasNearbyOption = true;
     }
   }
 
-  const needsModal = !isExact || (list.length > 1 && list[1].score >= 85);
+  // Fill any remaining slots from original candidate list
+  for (let i = primaryCap; i < list.length && enriched.length < limit; i++) {
+    const c = list[i];
+    const reason = isExactSearchMatch(rawQuery, c) ? "exact" : "fuzzy";
+    pushUnique(c, reason);
+  }
+
+  const needsModal =
+    !isBayOrPoleExact &&
+    (!isExact || hasNearbyOption || (list.length > 1 && list[1].score >= 85));
+
   return {
     needsModal,
     isExact,
+    hasNearbyOption,
     candidates: enriched,
   };
 }

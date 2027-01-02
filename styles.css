@@ -2596,6 +2596,10 @@ input[type="range"].wait-slider::-moz-range-thumb {
   background: rgba(22, 163, 74, 0.14);
   color: #166534;
 }
+.confirm-reason-pill.nearby_carpark {
+  background: rgba(37, 99, 235, 0.14);
+  color: #1D4ED8;
+}
 .confirm-reason-pill.exact {
   background: rgba(37, 99, 235, 0.14);
   color: #1D4ED8;
