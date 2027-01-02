@@ -9,6 +9,7 @@ import {
   addMeterPayment,
   aggregateGroups,
   buildDemoBays,
+  buildSearchDisambiguation,
   classifyBay,
   computeStayEndMs,
   evaluateShortcutAlerts,
@@ -30,7 +31,7 @@ import {
   sanitizeShortcuts,
   searchPlacesFuzzy,
   summarizeBayStats,
-} from "./engine.js?v=20270102ux";
+} from "./engine.js?v=20270102dm";
 
 /* ============================================================================
    1. CONSTANTS, HELPERS & INDEXEDDB PERSISTENT CACHE
@@ -50,8 +51,8 @@ const SPACE_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const OCC_CACHE_TTL_MS = 50 * 1000; // 50s (< 60s poll interval to eliminate TTL drift!)
 const CARPARK_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 const BAY_STATS_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-const BAY_STATS_URL = "./data/bay-stats.json?v=20270102ux";
-const HK_STREETS_URL = "./data/hk-streets.json?v=20270102ux";
+const BAY_STATS_URL = "./data/bay-stats.json?v=20270102dm";
+const HK_STREETS_URL = "./data/hk-streets.json?v=20270102dm";
 const PROXY_TIMEOUT_MS = 10000;
 const DIRECT_TIMEOUT_MS = 15000;
 const STREET_ZOOM_THRESHOLD = 17;
@@ -194,6 +195,8 @@ const UI_STRINGS = Object.freeze({
     bayHopTitle: "尚餘 ≤ 15 分鐘 · 附近換位建議",
     bayHopSub: "遙距加時已用完，以下為 200 米內真實空位或快到期咪錶（已排除疑似壞感應器）：",
     bayHopCpTitle: "後備：附近有位時租停車場",
+    searchConfirmTitle: "你係咪想搵…？",
+    btnCancel: "取消",
     searchPlaceholder: "地標 / 街道 / 錶位",
     searchGo: "搜尋",
     addShortcut: "＋ 監察",
@@ -290,6 +293,8 @@ const UI_STRINGS = Object.freeze({
     bayHopTitle: "≤ 15m Left · Nearby Bay-Hop Relay",
     bayHopSub: "Remote top-ups used up. Real free / due-soon meters within 200m (suspect sensors excluded):",
     bayHopCpTitle: "Fallback: Nearby Hourly Car Parks",
+    searchConfirmTitle: "Did you mean…?",
+    btnCancel: "Cancel",
     searchPlaceholder: "Place / Street / Bay",
     searchGo: "Go",
     addShortcut: "+ Watch",
@@ -1332,11 +1337,13 @@ const detailSheet = document.getElementById("detailSheet");
 const settingsModal = document.getElementById("settingsModal");
 const shortcutModal = document.getElementById("shortcutModal");
 const bayHopModal = document.getElementById("bayHopModal");
+const searchConfirmModal = document.getElementById("searchConfirmModal");
 
 function openDetailSheet(bay, cls) {
   if (settingsModal) settingsModal.classList.remove("open");
   if (shortcutModal) shortcutModal.classList.remove("open");
   if (bayHopModal) bayHopModal.classList.remove("open");
+  if (searchConfirmModal) searchConfirmModal.classList.remove("open");
   state.selectedBayId = bay.id;
   populateDetailSheet(bay, cls);
   backdrop.classList.add("open");
@@ -1718,6 +1725,7 @@ function closeOverlays() {
   if (settingsModal) settingsModal.classList.remove("open");
   if (shortcutModal) shortcutModal.classList.remove("open");
   if (bayHopModal) bayHopModal.classList.remove("open");
+  if (searchConfirmModal) searchConfirmModal.classList.remove("open");
   if (hadSelection) scheduleRender();
 }
 
@@ -3296,7 +3304,206 @@ async function loadHkStreets() {
   }
 }
 
-function bindSmartAutocomplete(inputId, suggestId, onSelect) {
+let searchMiniMap = null;
+let searchMiniLayer = null;
+let searchConfirmState = { items: [], selectedIdx: 0, onConfirm: null };
+
+function formatSearchDistLabel(distMeters, isZh) {
+  if (!Number.isFinite(distMeters)) return "";
+  if (distMeters >= 1000) {
+    return `${(distMeters / 1000).toFixed(1)} ${isZh ? "公里" : "km"}`;
+  }
+  return `${distMeters} ${isZh ? "米" : "m"}`;
+}
+
+function getSearchRefOrigin() {
+  if (userGpsMarker) {
+    const ll = userGpsMarker.getLatLng();
+    return { lat: ll.lat, lng: ll.lng, isGps: true };
+  }
+  const c = map.getCenter();
+  return { lat: c.lat, lng: c.lng, isGps: false };
+}
+
+function ensureSearchMiniMap() {
+  if (searchMiniMap) return searchMiniMap;
+  const el = document.getElementById("searchMiniMap");
+  if (!el || typeof L === "undefined") return null;
+  searchMiniMap = L.map(el, {
+    center: [22.278, 114.182],
+    zoom: 14,
+    zoomControl: false,
+    attributionControl: false,
+  });
+  L.tileLayer(
+    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+    { maxNativeZoom: 19, maxZoom: 19, className: "positron-styled-tiles" }
+  ).addTo(searchMiniMap);
+  searchMiniLayer = L.layerGroup().addTo(searchMiniMap);
+  return searchMiniMap;
+}
+
+function renderSearchMiniMapSelection() {
+  const mini = ensureSearchMiniMap();
+  if (!mini || !searchMiniLayer) return;
+  searchMiniLayer.clearLayers();
+
+  const items = searchConfirmState.items;
+  const sel = items[searchConfirmState.selectedIdx];
+  const origin = getSearchRefOrigin();
+  const boundsPts = [];
+
+  if (Number.isFinite(origin.lat) && Number.isFinite(origin.lng)) {
+    boundsPts.push([origin.lat, origin.lng]);
+    L.circleMarker([origin.lat, origin.lng], {
+      radius: 6,
+      color: "#FFFFFF",
+      weight: 2,
+      fillColor: "#9E4756",
+      fillOpacity: 1,
+    }).addTo(searchMiniLayer);
+  }
+
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!Number.isFinite(it.lat) || !Number.isFinite(it.lng)) continue;
+    const isSel = i === searchConfirmState.selectedIdx;
+    if (isSel) boundsPts.push([it.lat, it.lng]);
+    L.circleMarker([it.lat, it.lng], {
+      radius: isSel ? 8 : 5,
+      color: "#FFFFFF",
+      weight: 2,
+      fillColor: isSel ? "#2563EB" : "#64748B",
+      fillOpacity: isSel ? 1 : 0.72,
+    })
+      .on("click", () => selectSearchConfirmIndex(i))
+      .addTo(searchMiniLayer);
+  }
+
+  if (sel && Number.isFinite(origin.lat) && Number.isFinite(origin.lng)) {
+    L.polyline(
+      [
+        [origin.lat, origin.lng],
+        [sel.lat, sel.lng],
+      ],
+      { color: "#2563EB", weight: 2.5, opacity: 0.75, dashArray: "5 5" }
+    ).addTo(searchMiniLayer);
+  }
+
+  if (boundsPts.length >= 2) {
+    mini.fitBounds(L.latLngBounds(boundsPts).pad(0.32), { maxZoom: 16, animate: false });
+  } else if (sel) {
+    mini.setView([sel.lat, sel.lng], 16, { animate: false });
+  }
+}
+
+function selectSearchConfirmIndex(idx) {
+  if (idx < 0 || idx >= searchConfirmState.items.length) return;
+  searchConfirmState.selectedIdx = idx;
+  const listEl = document.getElementById("searchConfirmList");
+  if (listEl) {
+    listEl.querySelectorAll(".confirm-item").forEach((btn, i) => {
+      btn.classList.toggle("active", i === idx);
+    });
+  }
+  renderSearchMiniMapSelection();
+}
+
+function openSearchConfirmModal(rawQuery, disambig, mode, onConfirm) {
+  if (!searchConfirmModal) {
+    if (disambig.candidates[0]) onConfirm(disambig.candidates[0]);
+    return;
+  }
+  hideAllSearchSuggests();
+  const isZh = state.lang === "zh";
+  searchConfirmState = {
+    items: disambig.candidates,
+    selectedIdx: 0,
+    onConfirm,
+  };
+
+  const headingEl = document.getElementById("searchConfirmHeading");
+  const subEl = document.getElementById("searchConfirmSub");
+  const goBtn = document.getElementById("searchConfirmGoBtn");
+  const listEl = document.getElementById("searchConfirmList");
+
+  if (headingEl) {
+    headingEl.textContent = isZh ? `你係咪想搵「${rawQuery}」？` : `Did you mean "${rawQuery}"?`;
+  }
+  if (subEl) {
+    const origin = getSearchRefOrigin();
+    const refTxt = origin.isGps
+      ? isZh ? "你目前 GPS 位置" : "your GPS location"
+      : isZh ? "目前地圖中心" : "map center";
+    subEl.textContent = disambig.isExact
+      ? isZh
+        ? `有多個相近選擇（距離由${refTxt}起計），請先揀選：`
+        : `Multiple close matches (distance from ${refTxt}). Pick one:`
+      : isZh
+      ? `搵唔到完全相符名稱（距離由${refTxt}起計），請揀選最啱嘅地點：`
+      : `No exact match (distance from ${refTxt}). Pick the best match:`;
+  }
+  if (goBtn) {
+    goBtn.textContent =
+      mode === "planner"
+        ? isZh ? "設為目的地" : "Set Destination"
+        : isZh ? "跳轉到此處" : "Go Here";
+  }
+
+  if (listEl) {
+    listEl.innerHTML = disambig.candidates
+      .map((item, idx) => {
+        const title = isZh ? item.titleTc || item.titleEn : item.titleEn || item.titleTc;
+        const badge = getSearchTypeLabel(item.type, isZh);
+        const reasonTxt =
+          item.matchReason === "exact"
+            ? isZh ? "完全相符" : "Exact"
+            : item.matchReason === "nearby_meter"
+            ? isZh ? "附近咪錶街" : "Nearby meter"
+            : isZh ? "相近字詞" : "Close match";
+        const distVal = formatSearchDistLabel(item.distMeters, isZh);
+        const distSub =
+          item.distMeters !== null
+            ? item.distMeters <= 1200
+              ? isZh ? `步行 ~${item.walkMins}分` : `~${item.walkMins}m walk`
+              : isZh ? `車程 ~${item.driveMins}分` : `~${item.driveMins}m drive`
+            : "";
+        return (
+          `<button type="button" class="confirm-item${idx === 0 ? " active" : ""}" data-cf-idx="${idx}">` +
+          `<div class="confirm-item-main">` +
+          `<div class="confirm-item-top">` +
+          `<span class="suggest-badge ${escapeHtml(item.type || "address")}">${escapeHtml(badge)}</span>` +
+          `<span class="confirm-reason-pill ${escapeHtml(item.matchReason || "fuzzy")}">${escapeHtml(reasonTxt)}</span>` +
+          `</div>` +
+          `<div class="confirm-item-title">${escapeHtml(title)}</div>` +
+          (item.subTc || item.subEn ? `<div class="confirm-item-sub">${escapeHtml(isZh ? item.subTc || item.subEn : item.subEn || item.subTc)}</div>` : "") +
+          `</div>` +
+          (distVal
+            ? `<div class="confirm-item-dist"><div class="confirm-dist-val">${escapeHtml(distVal)}</div><div class="confirm-dist-sub">${escapeHtml(distSub)}</div></div>`
+            : "") +
+          `</button>`
+        );
+      })
+      .join("");
+  }
+
+  if (settingsModal) settingsModal.classList.remove("open");
+  if (shortcutModal) shortcutModal.classList.remove("open");
+  if (bayHopModal) bayHopModal.classList.remove("open");
+  detailSheet.classList.remove("open");
+  backdrop.classList.add("open");
+  searchConfirmModal.classList.add("open");
+
+  requestAnimationFrame(() => {
+    const mini = ensureSearchMiniMap();
+    if (mini) {
+      mini.invalidateSize(false);
+      renderSearchMiniMapSelection();
+    }
+  });
+}
+
+function bindSmartAutocomplete(inputId, suggestId, onSelect, mode = "map") {
   const inp = document.getElementById(inputId);
   const box = document.getElementById(suggestId);
   if (!inp || !box) return { submitQuery: async () => {} };
@@ -3383,21 +3590,32 @@ function bindSmartAutocomplete(inputId, suggestId, onSelect) {
         hkStreets: state.hkStreets,
         limit: 6,
       });
-      if (local.length > 0) {
-        onSelect(local[0]);
+      let candidates = local;
+      if (candidates.length === 0 || candidates[0].score < 85) {
+        const cloud = await fetchGeocodeCloud(q);
+        if (cloud.length > 0) candidates = local.concat(cloud).slice(0, 6);
+      }
+      if (candidates.length === 0) {
+        showToast(
+          state.lang === "zh"
+            ? `找不到「${q}」— 試試輸入地標、商場、街道或縮寫（如 CWB / 教育路 / 時代廣場）`
+            : `"${q}" not found — try a landmark, mall, street, or CWB/TST/MK`
+        );
+        return false;
+      }
+      const origin = getSearchRefOrigin();
+      const disambig = buildSearchDisambiguation(q, candidates, {
+        originLat: origin.lat,
+        originLng: origin.lng,
+        hkStreets: state.hkStreets,
+        limit: 5,
+      });
+      if (disambig.needsModal) {
+        openSearchConfirmModal(q, disambig, mode, onSelect);
         return true;
       }
-      const cloud = await fetchGeocodeCloud(q);
-      if (cloud.length > 0) {
-        onSelect(cloud[0]);
-        return true;
-      }
-      showToast(
-        state.lang === "zh"
-          ? `找不到「${q}」— 試試輸入地標、商場、街道或縮寫（如 CWB / 教育路 / 時代廣場）`
-          : `"${q}" not found — try a landmark, mall, street, or CWB/TST/MK`
-      );
-      return false;
+      onSelect(disambig.candidates[0]);
+      return true;
     },
   };
 }
@@ -3436,8 +3654,22 @@ onId("refreshBtn", "click", () => {
   );
 });
 
-const mapSearchCtrl = bindSmartAutocomplete("baySearchInput", "mapSearchSuggest", selectMapSearchItem);
-const plannerSearchCtrl = bindSmartAutocomplete("plannerDestInput", "plannerDestSuggest", selectPlannerSearchItem);
+const mapSearchCtrl = bindSmartAutocomplete("baySearchInput", "mapSearchSuggest", selectMapSearchItem, "map");
+const plannerSearchCtrl = bindSmartAutocomplete("plannerDestInput", "plannerDestSuggest", selectPlannerSearchItem, "planner");
+
+onId("closeSearchConfirmBtn", "click", closeOverlays);
+onId("searchConfirmCancelBtn", "click", closeOverlays);
+onId("searchConfirmList", "click", (e) => {
+  const btn = e.target.closest("[data-cf-idx]");
+  if (!btn) return;
+  selectSearchConfirmIndex(Number(btn.dataset.cfIdx));
+});
+onId("searchConfirmGoBtn", "click", () => {
+  const picked = searchConfirmState.items[searchConfirmState.selectedIdx];
+  const cb = searchConfirmState.onConfirm;
+  closeOverlays();
+  if (picked && typeof cb === "function") cb(picked);
+});
 
 onId("baySearchForm", "submit", (e) => {
   e.preventDefault();

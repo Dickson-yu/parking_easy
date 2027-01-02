@@ -2669,6 +2669,110 @@ export function searchPlacesFuzzy(rawQuery, opts = {}) {
   return out;
 }
 
+/**
+ * Determines whether a search result is a direct/exact match for rawQuery.
+ * Exact Bay ID, Pole ID, or exact normalized TC/EN title returns true;
+ * typos, homophones (e.g. 樂富國徑 -> 羅富國徑), abbreviations, or partial hits return false.
+ */
+export function isExactSearchMatch(rawQuery, item) {
+  if (!item) return false;
+  const qRaw = String(rawQuery || "").trim();
+  if (!qRaw) return false;
+  const qUpper = qRaw.toUpperCase();
+  if (item.type === "bay" && item.bay && String(item.bay.id || "").toUpperCase() === qUpper) {
+    return true;
+  }
+  if (item.type === "pole" && item.bay && String(item.bay.pole || "").toUpperCase() === qUpper) {
+    return true;
+  }
+  const qNorm = normalizeSearchText(qRaw);
+  if (!qNorm) return false;
+  const tcNorm = normalizeSearchText(item.titleTc || "");
+  const enNorm = normalizeSearchText(item.titleEn || "");
+  return (tcNorm && tcNorm === qNorm) || (enNorm && enNorm === qNorm);
+}
+
+/**
+ * Enriches fuzzy search candidates with distance/ETA from origin and nearby metered side-streets
+ * so the disambiguation mini-map modal lets drivers compare & confirm before jumping.
+ */
+export function buildSearchDisambiguation(rawQuery, candidates, opts = {}) {
+  const { originLat = null, originLng = null, hkStreets = [], limit = 5 } = opts;
+  const list = Array.isArray(candidates) ? candidates : [];
+  if (list.length === 0) {
+    return { needsModal: false, isExact: false, candidates: [] };
+  }
+
+  const top = list[0];
+  const isExact = isExactSearchMatch(rawQuery, top);
+  const hasOrigin = Number.isFinite(originLat) && Number.isFinite(originLng);
+
+  const enriched = [];
+  const seen = new Set();
+
+  const pushUnique = (item, matchReason) => {
+    if (!item || !Number.isFinite(item.lat) || !Number.isFinite(item.lng)) return;
+    const key = `${item.type}:${normalizeSearchText(item.titleTc || item.titleEn || "")}:${item.lat.toFixed(3)},${item.lng.toFixed(3)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const distMeters = hasOrigin
+      ? Math.round(haversineMeters(originLat, originLng, item.lat, item.lng))
+      : null;
+    enriched.push({
+      ...item,
+      matchReason,
+      distMeters,
+      walkMins: distMeters !== null ? Math.max(1, Math.round(distMeters / 75)) : null,
+      driveMins: distMeters !== null ? Math.max(1, Math.round(distMeters / 400)) : null,
+    });
+  };
+
+  for (let i = 0; i < list.length && enriched.length < limit; i++) {
+    const c = list[i];
+    const reason = isExactSearchMatch(rawQuery, c) ? "exact" : "fuzzy";
+    pushUnique(c, reason);
+  }
+
+  // If top match is a landmark/commercial road (often no meters directly on it, e.g. 教育路),
+  // append closest metered side streets within 450m from hkStreets so user can pick a meter street directly.
+  if (top && top.type === "landmark" && Array.isArray(hkStreets) && hkStreets.length > 0 && enriched.length < limit) {
+    const nearby = [];
+    for (let i = 0; i < hkStreets.length; i++) {
+      const row = hkStreets[i];
+      if (!row || row.length < 6) continue;
+      const d = haversineMeters(top.lat, top.lng, row[4], row[5]);
+      if (d <= 450) {
+        nearby.push({ row, d: Math.round(d) });
+      }
+    }
+    nearby.sort((a, b) => a.d - b.d);
+    for (let i = 0; i < nearby.length && enriched.length < limit; i++) {
+      const { row, d } = nearby[i];
+      const n = row[6] || 0;
+      pushUnique(
+        {
+          type: "street",
+          score: 60 - i,
+          titleTc: row[0] || row[1],
+          titleEn: row[1] || row[0],
+          subTc: `${row[2] || ""} · ${n} 個咪錶（距目標 ${d}m）`.replace(/^ · /, ""),
+          subEn: `${row[3] || ""} · ${n} meters (${d}m away)`.replace(/^ · /, ""),
+          lat: row[4],
+          lng: row[5],
+        },
+        "nearby_meter"
+      );
+    }
+  }
+
+  const needsModal = !isExact || (list.length > 1 && list[1].score >= 85);
+  return {
+    needsModal,
+    isExact,
+    candidates: enriched,
+  };
+}
+
 /* ============================================================================
    7. MULTI-ZOOM AGGREGATION (STREET LEVEL Z15-16 & DISTRICT LEVEL Z12-14)
    ============================================================================ */

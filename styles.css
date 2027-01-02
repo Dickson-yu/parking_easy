@@ -2499,6 +2499,120 @@ input[type="range"].wait-slider::-moz-range-thumb {
   flex-shrink: 0;
 }
 
+/* Search Disambiguation Modal (Mini-map + Distance picker) */
+.search-confirm-modal {
+  width: min(94vw, 430px);
+  max-height: min(88dvh, 660px);
+}
+.search-mini-map {
+  width: 100%;
+  height: 175px;
+  margin-top: 8px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+  background: #EFECE6;
+}
+.search-confirm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.confirm-item {
+  appearance: none;
+  width: 100%;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 11px;
+  background: var(--bg-linen);
+  border: 1.5px solid var(--border);
+  cursor: pointer;
+  font-family: var(--font-sans);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.confirm-item:hover {
+  border-color: var(--ink-mid);
+}
+.confirm-item.active {
+  background: rgba(37, 99, 235, 0.08);
+  border-color: #2563EB;
+}
+.confirm-item-main {
+  min-width: 0;
+  flex: 1;
+}
+.confirm-item-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.confirm-item-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.confirm-item-sub {
+  font-size: 11px;
+  color: var(--ink-mid);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.confirm-item-dist {
+  text-align: right;
+  flex-shrink: 0;
+}
+.confirm-dist-val {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 800;
+  color: #1D4ED8;
+}
+.confirm-dist-sub {
+  font-size: 10px;
+  color: var(--ink-muted);
+}
+.confirm-reason-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(217, 119, 6, 0.14);
+  color: #B45309;
+  flex-shrink: 0;
+}
+.confirm-reason-pill.nearby_meter {
+  background: rgba(22, 163, 74, 0.14);
+  color: #166534;
+}
+.confirm-reason-pill.exact {
+  background: rgba(37, 99, 235, 0.14);
+  color: #1D4ED8;
+}
+.search-confirm-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+.search-confirm-actions .btn-secondary {
+  flex: 0 0 92px;
+  width: auto;
+}
+.search-confirm-actions .btn-primary {
+  flex: 1;
+}
+
 /* Toast */
 .toast {
   position: absolute;

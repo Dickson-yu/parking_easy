@@ -21,7 +21,7 @@
     crossorigin=""
   ></script>
 
-  <link rel="stylesheet" href="./styles.css?v=20270102ux" />
+  <link rel="stylesheet" href="./styles.css?v=20270102dm" />
 </head>
 <body>
   <div id="app">
@@ -518,9 +518,24 @@
       </div>
     </div>
 
+    <!-- Search Disambiguation Modal (Non-exact match mini-map preview) -->
+    <div id="searchConfirmModal" class="modal search-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="searchConfirmHeading">
+      <div class="settings-header">
+        <h3 id="searchConfirmHeading" data-i18n="searchConfirmTitle">你係咪想搵…？</h3>
+        <button id="closeSearchConfirmBtn" class="icon-btn" type="button" aria-label="關閉">✕</button>
+      </div>
+      <div id="searchConfirmSub" class="shortcut-modal-hint">搵唔到完全相符嘅地點，以下係相近或附近有咪錶嘅選擇：</div>
+      <div id="searchMiniMap" class="search-mini-map" aria-label="候選地點預覽地圖"></div>
+      <div id="searchConfirmList" class="search-confirm-list"></div>
+      <div class="search-confirm-actions">
+        <button id="searchConfirmCancelBtn" class="btn-secondary" type="button" data-i18n="btnCancel">取消</button>
+        <button id="searchConfirmGoBtn" class="btn-primary" type="button">跳轉到此處</button>
+      </div>
+    </div>
+
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </div>
 
-  <script type="module" src="./js/app.js?v=20270102ux"></script>
+  <script type="module" src="./js/app.js?v=20270102dm"></script>
 </body>
 </html>

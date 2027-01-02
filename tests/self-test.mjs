@@ -13,6 +13,7 @@ import {
   addMeterPayment,
   aggregateGroups,
   buildDemoBays,
+  buildSearchDisambiguation,
   classifyBay,
   computeMeterStayPlan,
   computeStayEndMs,
@@ -29,6 +30,7 @@ import {
   getMeterTimerSnapshot,
   haversineMeters,
   isBatchResetTimestamp,
+  isExactSearchMatch,
   mergeSpaceAndOccupancy,
   normalizeCarparksPayload,
   normalizeSearchText,
@@ -1383,6 +1385,35 @@ await test("Cache-buster version consistency across index.html and js/app.js", (
   assert.equal(cssVer, appVer, `styles.css (${cssVer}) != app.js (${appVer})`);
   assert.equal(cssVer, engVer, `styles.css (${cssVer}) != engine.js (${engVer})`);
   assert.equal(cssVer, statsVer, `styles.css (${cssVer}) != bay-stats.json (${statsVer})`);
+});
+
+await test("Search Disambiguation: exact matches jump directly, typos/non-exact open modal with distance & nearby metered streets", () => {
+  const now = hktEpoch(2026, 12, 30, 14, 0);
+  const idx = new SpatialBayIndex(buildDemoBays(now));
+  const hkStreetsPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../data/hk-streets.json");
+  const hkStreets = JSON.parse(fs.readFileSync(hkStreetsPath, "utf8"));
+  const opts = { index: idx, carparks: REAL_HK_DEMO_CARPARKS, hkStreets, limit: 6 };
+
+  // Exact Bay ID -> direct jump (needsModal === false)
+  const bayHits = searchPlacesFuzzy("2729A", opts);
+  assert.equal(isExactSearchMatch("2729A", bayHits[0]), true);
+  const bayD = buildSearchDisambiguation("2729A", bayHits, { originLat: 22.2736, originLng: 114.1842, hkStreets });
+  assert.equal(bayD.isExact, true);
+  assert.equal(bayD.needsModal, false);
+
+  // Homophone typo "樂富國徑" -> needsModal === true with distance & fuzzy reason
+  const typoHits = searchPlacesFuzzy("樂富國徑", opts);
+  assert.equal(isExactSearchMatch("樂富國徑", typoHits[0]), false);
+  const typoD = buildSearchDisambiguation("樂富國徑", typoHits, { originLat: 22.2736, originLng: 114.1842, hkStreets });
+  assert.equal(typoD.needsModal, true);
+  assert.equal(typoD.candidates[0].matchReason, "fuzzy");
+  assert.ok(Number.isFinite(typoD.candidates[0].distMeters) && typoD.candidates[0].distMeters > 0);
+
+  // Landmark "教育路" -> appends nearby metered side streets (安康路 / 馬田路 / etc.)
+  const kauHits = searchPlacesFuzzy("教育路", opts);
+  const kauD = buildSearchDisambiguation("教育路", kauHits, { originLat: 22.445, originLng: 114.03, hkStreets, limit: 5 });
+  assert.ok(kauD.candidates.some((c) => c.matchReason === "nearby_meter"), "Should include nearby metered side streets for 教育路");
+  assert.ok(kauD.candidates.length >= 2);
 });
 
 console.log(`\n========================================`);
