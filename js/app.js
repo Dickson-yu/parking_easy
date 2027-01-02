@@ -3209,10 +3209,17 @@ async function fetchGeocodeCloud(query) {
   if (geocodeMemCache.has(key)) return geocodeMemCache.get(key);
 
   try {
-    const r = await fetchWithTimeout(`/api/geocode?q=${encodeURIComponent(q)}`, {}, 4500);
-    if (!r.ok) return [];
-    const j = await r.json();
-    const list = j && j.ok && Array.isArray(j.results) ? j.results : [];
+    const [baysRes, geoRes] = await Promise.all([
+      fetchWithTimeout(`/api/bays?q=${encodeURIComponent(q)}`, {}, 3500)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetchWithTimeout(`/api/geocode?q=${encodeURIComponent(q)}`, {}, 4500)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+    ]);
+    const fromBays = baysRes && baysRes.ok && Array.isArray(baysRes.results) ? baysRes.results : [];
+    const fromGeo = geoRes && geoRes.ok && Array.isArray(geoRes.results) ? geoRes.results : [];
+    const list = fromBays.concat(fromGeo).slice(0, 6);
     geocodeMemCache.set(key, list);
     return list;
   } catch {

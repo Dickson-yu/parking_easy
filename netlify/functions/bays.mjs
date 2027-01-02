@@ -3,6 +3,7 @@ import {
   mergeSpaceAndOccupancy,
   parseOccupancyCsv,
   parseSpacesCsv,
+  searchPlacesFuzzy,
 } from "../../js/engine.js";
 
 const DIRECT_SPACE_URL =
@@ -157,6 +158,28 @@ export async function handleBaysRequest(request, fetchImpl = fetch) {
 
   try {
     const url = new URL(request.url);
+    const searchQuery = (url.searchParams.get("q") || "").trim();
+    if (searchQuery) {
+      const index = await ensureFreshIndex(fetchImpl);
+      const matches = searchPlacesFuzzy(searchQuery, { index, carparks: [], limit: 6 }).map((m) => ({
+        type: m.type,
+        titleTc: m.titleTc,
+        titleEn: m.titleEn,
+        subTc: m.subTc,
+        subEn: m.subEn,
+        lat: m.lat,
+        lng: m.lng,
+        bay: m.bay || null,
+      }));
+      return new Response(
+        JSON.stringify({ ok: true, count: matches.length, results: matches }),
+        {
+          status: 200,
+          headers: { ...headers, "Cache-Control": "public, max-age=300, s-maxage=3600" },
+        }
+      );
+    }
+
     const minLat = parseFloat(url.searchParams.get("minLat") ?? "22.12");
     const maxLat = parseFloat(url.searchParams.get("maxLat") ?? "22.60");
     const minLng = parseFloat(url.searchParams.get("minLng") ?? "113.80");

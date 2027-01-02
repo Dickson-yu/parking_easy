@@ -1347,6 +1347,12 @@ await test("Smart Fuzzy Search finds landmarks, abbreviations, Simplified Chines
   const rTypo = searchPlacesFuzzy("sogoo", opts);
   assert.ok(rTypo.some((x) => x.titleEn.toLowerCase().includes("sogo")));
 
+  // Cantonese homophone / voice-input CJK typos
+  const rLokFu = searchPlacesFuzzy("樂富國徑", opts);
+  assert.ok(rLokFu.length > 0 && rLokFu[0].titleTc.includes("羅富國徑"), "樂富國徑 must fuzzy-match 羅富國徑");
+  const rWongNai = searchPlacesFuzzy("黃泥湧道", opts);
+  assert.ok(rWongNai.some((x) => x.titleTc.includes("黃泥涌道")), "黃泥湧道 must fuzzy-match 黃泥涌道");
+
   const t0 = performance.now();
   for (let i = 0; i < 50; i++) searchPlacesFuzzy("times sq", opts);
   const avgMs = (performance.now() - t0) / 50;

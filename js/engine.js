@@ -2420,12 +2420,43 @@ function scoreFuzzyTarget(qNorm, qCompact, tokens, targetNorm) {
     if (matched > 0 && matched >= tokens.length - 1) return 42;
   }
 
-  // Typo tolerance (1 edit distance) on Latin tokens >= 3 chars
+  // Typo / Cantonese homophone tolerance (1 edit distance) on Latin OR CJK words >= 3 chars
   const targetWords = targetNorm.split(" ");
-  if (tokens.length === 1 && /^[a-z0-9]{3,}$/.test(tokens[0])) {
+  if (tokens.length === 1 && qCompact.length >= 3) {
     for (let w = 0; w < targetWords.length; w++) {
-      if (isOneEditAway(tokens[0], targetWords[w])) return 52;
+      const tw = targetWords[w];
+      if (isOneEditAway(qCompact, tw)) return 62;
     }
+  }
+
+  // CJK partial / homophone overlap (e.g. 樂富國徑 -> 羅富國徑, 黃泥湧道 -> 黃泥涌道)
+  if (qCompact.length >= 3 && /[\u4e00-\u9fff]/.test(qCompact)) {
+    let bestCjk = 0;
+    for (let w = 0; w < targetWords.length; w++) {
+      const tw = targetWords[w];
+      if (tw.length < 3 || !/[\u4e00-\u9fff]/.test(tw)) continue;
+      let hitChars = 0;
+      for (let i = 0; i < qCompact.length; i++) {
+        if (tw.indexOf(qCompact[i]) !== -1) hitChars++;
+      }
+      if (hitChars < qCompact.length - 1) continue;
+      // Require at least one matching 2-char bigram to prevent unrelated street noise
+      let hasBigram = false;
+      for (let i = 0; i < qCompact.length - 1; i++) {
+        if (tw.indexOf(qCompact.slice(i, i + 2)) !== -1) {
+          hasBigram = true;
+          break;
+        }
+      }
+      if (hasBigram) {
+        const ratio = hitChars / Math.max(qCompact.length, tw.length);
+        if (ratio >= 0.6) {
+          const sc = Math.round(50 + ratio * 15);
+          if (sc > bestCjk) bestCjk = sc;
+        }
+      }
+    }
+    if (bestCjk > 0) return bestCjk;
   }
   return 0;
 }
