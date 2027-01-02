@@ -31,12 +31,14 @@ import {
   isBatchResetTimestamp,
   mergeSpaceAndOccupancy,
   normalizeCarparksPayload,
+  normalizeSearchText,
   parseCsvLine,
   parseHktCsvTimestamp,
   parseOccupancyCsv,
   parseSpacesCsv,
   sanitizeMeterTimer,
   sanitizeShortcuts,
+  searchPlacesFuzzy,
   summarizeBayStats,
 } from "../js/engine.js";
 import { handleBaysRequest, resetCacheForTest } from "../netlify/functions/bays.mjs";
@@ -1283,6 +1285,86 @@ await test("findBayHopCandidates returns 200m real free/due-soon bays (excluding
   assert.ok(!res.bays.some((b) => b.bay.id === "2729A"), "Should exclude current bay");
   assert.ok(!res.bays.some((b) => b.bay.id === "2731A"), "Should exclude suspect 36h-vacant bay");
   assert.ok(res.carparks.length >= 1, "Should include nearby carpark fallback");
+});
+
+await test("Free-period (off-hours) bays still show exact arrival time, elapsed duration, and free/suspect status", () => {
+  // 21:37 HKT on Wed -> Sched H (08:00-20:00) is in free_offhours
+  const now = hktEpoch(2026, 12, 30, 21, 37);
+  const arr = hktEpoch(2026, 12, 30, 19, 4); // 2h 33m ago
+  const occBay = { id: "23345A", pole: "23345", op: "H", lpp: 120, meterStatus: "N", status: "O", changedTs: arr };
+  const clsOcc = classifyBay(occBay, now, { lang: "zh", displayMode: "both" });
+  assert.equal(clsOcc.tier, "offhours");
+  assert.equal(clsOcc.isOffHours, true);
+  assert.equal(clsOcc.pillText, "19:04");
+  assert.equal(clsOcc.subText, "2時33分");
+
+  const freeBay = { id: "23345B", pole: "23345", op: "H", lpp: 120, meterStatus: "N", status: "V", changedTs: now - 10 * 60000 };
+  const clsFree = classifyBay(freeBay, now, { lang: "zh", displayMode: "both" });
+  assert.equal(clsFree.tier, "free");
+  assert.equal(clsFree.isOffHours, true);
+  assert.equal(clsFree.pillText, "空位");
+  assert.equal(clsFree.subText, "免費");
+
+  const stuckBay = { id: "23346A", pole: "23346", op: "H", lpp: 120, meterStatus: "N", status: "V", changedTs: now - 48 * 3600000 };
+  const clsStuck = classifyBay(stuckBay, now, { lang: "zh", displayMode: "both" });
+  assert.equal(clsStuck.tier, "suspect");
+  assert.equal(clsStuck.pillText, "空位?");
+});
+
+await test("PixelCollisionHash keeps all bay leader lines pointing in one uniform direction (dx >= 0, dy <= 0)", () => {
+  const collider = new PixelCollisionHash(52, 33);
+  for (let i = 0; i < 200; i++) {
+    const res = collider.place((i % 10) * 14, Math.floor(i / 10) * 12, false);
+    if (res.placed) {
+      assert.ok(res.dx >= 0 && res.dx <= 56, `dx=${res.dx} must be in [0, 56]`);
+      assert.ok(res.dy <= 0 && res.dy >= -36, `dy=${res.dy} must be in [-36, 0]`);
+    }
+  }
+});
+
+await test("Smart Fuzzy Search finds landmarks, abbreviations, Simplified Chinese, carparks, streets, bays & typos in <2ms", () => {
+  const now = hktEpoch(2026, 12, 30, 14, 0);
+  const idx = new SpatialBayIndex(buildDemoBays(now));
+  const opts = { index: idx, carparks: REAL_HK_DEMO_CARPARKS, limit: 6 };
+
+  assert.equal(normalizeSearchText("铜锣湾 rd"), "銅鑼灣 road");
+
+  const rCwb = searchPlacesFuzzy("cwb", opts);
+  assert.ok(rCwb.length > 0 && rCwb[0].titleTc.includes("銅鑼灣"));
+
+  const rSimp = searchPlacesFuzzy("时代广场", opts);
+  assert.ok(rSimp.length > 0 && rSimp[0].titleTc.includes("時代廣場"));
+
+  const rAbbrev = searchPlacesFuzzy("times sq", opts);
+  assert.ok(rAbbrev.length > 0 && rAbbrev[0].titleEn.toLowerCase().includes("times square"));
+
+  const rStreet = searchPlacesFuzzy("wong nai rd", opts);
+  assert.ok(rStreet.some((x) => x.titleTc.includes("黃泥涌道")));
+
+  const rBay = searchPlacesFuzzy("2729a", opts);
+  assert.ok(rBay.length > 0 && rBay[0].type === "bay" && rBay[0].bay.id === "2729A");
+
+  const rTypo = searchPlacesFuzzy("sogoo", opts);
+  assert.ok(rTypo.some((x) => x.titleEn.toLowerCase().includes("sogo")));
+
+  const t0 = performance.now();
+  for (let i = 0; i < 50; i++) searchPlacesFuzzy("times sq", opts);
+  const avgMs = (performance.now() - t0) / 50;
+  assert.ok(avgMs < 2, `Fuzzy search too slow: ${avgMs.toFixed(2)}ms`);
+});
+
+await test("Cache-buster version consistency across index.html and js/app.js", () => {
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const idxHtml = fs.readFileSync(path.join(root, "index.html"), "utf8");
+  const appJs = fs.readFileSync(path.join(root, "js/app.js"), "utf8");
+  const cssVer = idxHtml.match(/styles\.css\?v=([0-9a-zA-Z]+)/)?.[1];
+  const appVer = idxHtml.match(/js\/app\.js\?v=([0-9a-zA-Z]+)/)?.[1];
+  const engVer = appJs.match(/engine\.js\?v=([0-9a-zA-Z]+)/)?.[1];
+  const statsVer = appJs.match(/bay-stats\.json\?v=([0-9a-zA-Z]+)/)?.[1];
+  assert.ok(cssVer, "styles.css version missing");
+  assert.equal(cssVer, appVer, `styles.css (${cssVer}) != app.js (${appVer})`);
+  assert.equal(cssVer, engVer, `styles.css (${cssVer}) != engine.js (${engVer})`);
+  assert.equal(cssVer, statsVer, `styles.css (${cssVer}) != bay-stats.json (${statsVer})`);
 });
 
 console.log(`\n========================================`);

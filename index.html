@@ -21,7 +21,7 @@
     crossorigin=""
   ></script>
 
-  <link rel="stylesheet" href="./styles.css?v=20270102ss" />
+  <link rel="stylesheet" href="./styles.css?v=20270102ux" />
 </head>
 <body>
   <div id="app">
@@ -80,7 +80,7 @@
       <!-- Horizontal Filter Pills -->
       <div id="filterStrip" class="filter-strip" role="toolbar" aria-label="咪錶篩選">
         <form id="baySearchForm" class="bay-search-form" autocomplete="off">
-          <input id="baySearchInput" class="bay-search-input" type="text" placeholder="錶位 / 街道" aria-label="搜尋錶位編號、燈柱或街名" />
+          <input id="baySearchInput" class="bay-search-input" type="text" placeholder="地標 / 街道 / 錶位" aria-label="搜尋地標、街道、停車場或錶位編號" />
           <button id="baySearchGoBtn" class="bay-search-go" type="submit" data-i18n="searchGo">搜尋</button>
         </form>
 
@@ -105,20 +105,24 @@
           <span class="dot free"></span><span data-i18n="freeDueOnly">只看空位 + 快到期</span>
         </button>
       </div>
+
+      <!-- Live Smart Search Dropdown for Map -->
+      <div id="mapSearchSuggest" class="search-suggest" role="listbox" aria-label="搜尋建議" hidden></div>
     </header>
 
     <!-- Smart Stay Planner Tab (長泊規劃) -->
     <main id="plannerView" class="planner-view" role="tabpanel" aria-labelledby="tabPlannerBtn" hidden>
       <div class="planner-container">
         <section class="planner-form-card">
-          <div class="planner-field">
+          <div class="planner-field planner-dest-field">
             <label class="planner-label" for="plannerDestInput" data-i18n="plannerDestLbl">目的地</label>
             <form id="plannerDestForm" class="planner-dest-row" autocomplete="off">
-              <input id="plannerDestInput" class="planner-input" type="text" placeholder="搜尋街道或錶位（留空用地圖中心）" aria-label="目的地街道或錶位" />
+              <input id="plannerDestInput" class="planner-input" type="text" placeholder="搜尋地標、商場、街道或縮寫（如 時代廣場 / CWB）" aria-label="目的地地標、街道或錶位" />
               <button id="plannerDestSearchBtn" class="planner-mini-btn" type="submit" data-i18n="searchGo">搜尋</button>
               <button id="plannerUseCenterBtn" class="planner-mini-btn ghost" type="button" data-i18n="plannerUseCenter" title="使用目前地圖中心">地圖中心</button>
               <button id="plannerUseGpsBtn" class="planner-mini-btn ghost" type="button" data-i18n="plannerUseGps" title="使用 GPS 定位">GPS</button>
             </form>
+            <div id="plannerDestSuggest" class="search-suggest inline" role="listbox" aria-label="目的地建議" hidden></div>
             <div id="plannerDestMeta" class="planner-dest-meta">目前目標：地圖中心</div>
           </div>
 
@@ -517,6 +521,6 @@
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </div>
 
-  <script type="module" src="./js/app.js?v=20270102ss"></script>
+  <script type="module" src="./js/app.js?v=20270102ux"></script>
 </body>
 </html>

@@ -821,18 +821,79 @@ export function classifyBay(bay, nowMs, opts = {}) {
   }
 
   if (opState === "free_offhours") {
+    const freeTag = isZh
+      ? hktNow.isHoliday
+        ? "公眾假期免費"
+        : "免費時段"
+      : hktNow.isHoliday
+      ? "Free Holiday"
+      : "Free Hours";
+
+    if (bay.status === "V") {
+      const elapsedMin =
+        bay.changedTs !== null && bay.changedTs !== undefined && Number.isFinite(bay.changedTs)
+          ? Math.max(0, (nowMs - bay.changedTs) / 60000)
+          : null;
+      const suspect = detectSuspectFreeBay(bay, nowMs, opts);
+      if (suspect) {
+        return {
+          tier: "suspect",
+          isOffHours: true,
+          pillText: isZh ? "空位?" : "FREE?",
+          subText: displayMode === "both" ? (isZh ? "待核" : "Check") : "",
+          statusLabel: isZh ? `疑感應器異常（${freeTag}）` : `Possible Sensor Issue (${freeTag})`,
+          elapsedMin,
+          arrivalHkt: bay.changedTs ? formatHktFull(bay.changedTs, hktNow, lang) : isZh ? "空置" : "Vacant",
+          suspectFree: true,
+          suspectReason: suspect.reason,
+        };
+      }
+      return {
+        tier: "free",
+        isOffHours: true,
+        pillText: isZh ? "空位" : "FREE",
+        subText: displayMode === "both" ? (isZh ? "免費" : "Free") : "",
+        statusLabel: isZh ? `現有空位（${freeTag}）` : `Free Now (${freeTag})`,
+        elapsedMin,
+        arrivalHkt: bay.changedTs ? formatHktFull(bay.changedTs, hktNow, lang) : isZh ? "空置" : "Vacant",
+      };
+    }
+
+    if (bay.status === "O" && bay.changedTs !== null && bay.changedTs !== undefined && Number.isFinite(bay.changedTs)) {
+      const elapsedMin = Math.max(0, (nowMs - bay.changedTs) / 60000);
+      const arrHkt = getHktParts(bay.changedTs);
+      const isPrevDay = arrHkt.dayKey < hktNow.dayKey;
+      const batchReset = isBatchResetHkt(arrHkt);
+      const elapsedLabel =
+        batchReset && elapsedMin >= 180
+          ? isZh
+            ? "過夜*"
+            : "Ovn.*"
+          : formatDuration(elapsedMin, lang);
+      const arrivalLabel = isPrevDay
+        ? isZh
+          ? "昨日"
+          : "Yest."
+        : pad2(arrHkt.hour) + ":" + pad2(arrHkt.minute) + (batchReset ? "*" : "");
+      return {
+        tier: "offhours",
+        isOffHours: true,
+        pillText: displayMode === "elapsed" ? elapsedLabel : arrivalLabel,
+        subText: displayMode === "both" ? elapsedLabel : "",
+        statusLabel: isZh ? `${freeTag} · 已泊車` : `${freeTag} · Parked`,
+        elapsedMin,
+        arrivalHkt: formatHktFull(arrHkt, hktNow, lang),
+        batchReset,
+      };
+    }
+
     return {
       tier: "offhours",
-      pillText: isZh ? "非收費" : "OFF",
-      statusLabel: isZh
-        ? hktNow.isHoliday
-          ? "公眾假期全日免費"
-          : "非收費時段（免費）"
-        : hktNow.isHoliday
-        ? "Free Today (HK Public Holiday)"
-        : "Outside Operating Hours (Free)",
-      elapsedMin: bay.changedTs ? Math.max(0, (nowMs - bay.changedTs) / 60000) : null,
-      arrivalHkt: bay.changedTs ? formatHktFull(bay.changedTs, hktNow, lang) : "—",
+      isOffHours: true,
+      pillText: isZh ? "免費" : "FREE HR",
+      statusLabel: isZh ? `${freeTag}（未有到達時間）` : `${freeTag} (arrival time unavailable)`,
+      elapsedMin: null,
+      arrivalHkt: "—",
     };
   }
 
@@ -1064,10 +1125,16 @@ export class PixelCollisionHash {
     this.invDy = 1 / minDy;
     const sx = Math.min(56, minDx + 2);
     const sy = Math.min(36, minDy + 2);
+    const hx = Math.round(sx * 0.55);
+    const hy = Math.round(sy * 0.55);
+    // Uniform upper-right direction (dx >= 0, dy <= 0) so leader lines stay parallel & never criss-cross
     this.offsets = [
       [0, 0],
-      [sx, 0], [-sx, 0], [0, -sy], [0, sy],
-      [sx, -sy], [-sx, sy], [sx, sy], [-sx, -sy],
+      [0, -sy],
+      [hx, -sy],
+      [sx, -sy],
+      [sx, -hy],
+      [sx, 0],
     ];
     this.buckets = new Map();
   }
@@ -2188,6 +2255,342 @@ export const REAL_HK_DEMO_CARPARKS = [
     nightParkWindow: "22:00–08:00",
   },
 ];
+
+/* ============================================================================
+   6G. SMART FUZZY PLACE SEARCH (HK LANDMARKS + CARPARKS + STREETS + BAYS)
+   ============================================================================ */
+export const HK_LANDMARKS = [
+  // Hong Kong Island
+  { tc: "銅鑼灣", en: "Causeway Bay", alias: "cwb sogo 崇光 希慎 hysan 時代廣場", subTc: "灣仔區", subEn: "Wan Chai", lat: 22.2800, lng: 114.1846 },
+  { tc: "時代廣場", en: "Times Square", alias: "ts cwb 銅鑼灣 勿地臣街", subTc: "銅鑼灣", subEn: "Causeway Bay", lat: 22.2783, lng: 114.1822 },
+  { tc: "崇光百貨 SOGO", en: "SOGO Causeway Bay", alias: "sogo cwb 銅鑼灣 軒尼詩道", subTc: "銅鑼灣", subEn: "Causeway Bay", lat: 22.2804, lng: 114.1845 },
+  { tc: "利園", en: "Lee Garden", alias: "leegarden cwb 銅鑼灣 希慎道", subTc: "銅鑼灣", subEn: "Causeway Bay", lat: 22.2780, lng: 114.1848 },
+  { tc: "跑馬地", en: "Happy Valley", alias: "hv 馬場 黃泥涌道 養和醫院", subTc: "灣仔區", subEn: "Wan Chai", lat: 22.2736, lng: 114.1842 },
+  { tc: "養和醫院", en: "Hong Kong Sanatorium & Hospital", alias: "hksh hv 跑馬地 山村道", subTc: "跑馬地", subEn: "Happy Valley", lat: 22.2692, lng: 114.1831 },
+  { tc: "灣仔", en: "Wan Chai", alias: "wc 會展 軒尼詩道 駱克道", subTc: "灣仔區", subEn: "Wan Chai", lat: 22.2775, lng: 114.1731 },
+  { tc: "香港會議展覽中心", en: "HKCEC", alias: "會展 灣仔北 convention", subTc: "灣仔", subEn: "Wan Chai", lat: 22.2833, lng: 114.1731 },
+  { tc: "金鐘太古廣場", en: "Pacific Place Admiralty", alias: "pp admiralty 金鐘", subTc: "金鐘", subEn: "Admiralty", lat: 22.2774, lng: 114.1653 },
+  { tc: "中環", en: "Central", alias: "ifc 置地 蘭桂坊 lkf 皇后大道中", subTc: "中西區", subEn: "Central & Western", lat: 22.2819, lng: 114.1583 },
+  { tc: "國際金融中心 IFC", en: "IFC Mall Central", alias: "ifc 中環 金融街", subTc: "中環", subEn: "Central", lat: 22.2855, lng: 114.1580 },
+  { tc: "上環", en: "Sheung Wan", alias: "sw 信德 港澳碼頭", subTc: "中西區", subEn: "Central & Western", lat: 22.2864, lng: 114.1516 },
+  { tc: "西環 / 堅尼地城", en: "Kennedy Town / Sai Wan", alias: "ktown ktc 西營盤 hku", subTc: "中西區", subEn: "Central & Western", lat: 22.2818, lng: 114.1286 },
+  { tc: "香港大學 HKU", en: "University of Hong Kong", alias: "hku 港大 薄扶林", subTc: "西區", subEn: "Pok Fu Lam", lat: 22.2830, lng: 114.1371 },
+  { tc: "瑪麗醫院", en: "Queen Mary Hospital", alias: "qmh 薄扶林 沙宣道 568", subTc: "薄扶林", subEn: "Pok Fu Lam", lat: 22.2704, lng: 114.1312 },
+  { tc: "數碼港", en: "Cyberport", alias: "薄扶林 鋼綫灣", subTc: "南區", subEn: "Southern", lat: 22.2610, lng: 114.1304 },
+  { tc: "香港仔", en: "Aberdeen", alias: "南區 鴨脷洲", subTc: "南區", subEn: "Southern", lat: 22.2479, lng: 114.1553 },
+  { tc: "黃竹坑", en: "Wong Chuk Hang", alias: "wch 海洋公園 南朗山", subTc: "南區", subEn: "Southern", lat: 22.2481, lng: 114.1683 },
+  { tc: "赤柱", en: "Stanley", alias: "赤柱廣場 赤柱市集", subTc: "南區", subEn: "Southern", lat: 22.2186, lng: 114.2116 },
+  { tc: "天后", en: "Tin Hau", alias: "維園 興發街 電氣道", subTc: "東區", subEn: "Eastern", lat: 22.2827, lng: 114.1918 },
+  { tc: "炮台山", en: "Fortress Hill", alias: "北角 油街", subTc: "東區", subEn: "Eastern", lat: 22.2882, lng: 114.1939 },
+  { tc: "北角", en: "North Point", alias: "np 渣華道 英皇道", subTc: "東區", subEn: "Eastern", lat: 22.2910, lng: 114.2007 },
+  { tc: "鰂魚涌 / 太古坊", en: "Quarry Bay / Taikoo Place", alias: "qb taikoo 英皇道", subTc: "東區", subEn: "Eastern", lat: 22.2880, lng: 114.2114 },
+  { tc: "太古城中心", en: "Cityplaza Taikoo Shing", alias: "太古 taikoo", subTc: "東區", subEn: "Eastern", lat: 22.2862, lng: 114.2175 },
+  { tc: "西灣河", en: "Sai Wan Ho", alias: "swh 太安樓 蘇豪東", subTc: "東區", subEn: "Eastern", lat: 22.2814, lng: 114.2223 },
+  { tc: "筲箕灣", en: "Shau Kei Wan", alias: "skw 東大街", subTc: "東區", subEn: "Eastern", lat: 22.2791, lng: 114.2292 },
+  { tc: "柴灣", en: "Chai Wan", alias: "cw 小西灣 東區醫院", subTc: "東區", subEn: "Eastern", lat: 22.2643, lng: 114.2371 },
+
+  // Kowloon
+  { tc: "尖沙咀", en: "Tsim Sha Tsui", alias: "tst k11 海港城 廣東道 彌敦道", subTc: "油尖旺區", subEn: "Yau Tsim Mong", lat: 22.2974, lng: 114.1722 },
+  { tc: "海港城", en: "Harbour City", alias: "hc tst 尖沙咀 廣東道", subTc: "尖沙咀", subEn: "Tsim Sha Tsui", lat: 22.2953, lng: 114.1687 },
+  { tc: "K11 MUSEA", en: "K11 MUSEA", alias: "k11 tst 尖沙咀 星光大道", subTc: "尖沙咀", subEn: "Tsim Sha Tsui", lat: 22.2943, lng: 114.1743 },
+  { tc: "圓方 ELEMENTS", en: "ELEMENTS West Kowloon", alias: "elements 九龍站 西九", subTc: "西九龍", subEn: "West Kowloon", lat: 22.3048, lng: 114.1615 },
+  { tc: "佐敦", en: "Jordan", alias: "伊利沙伯醫院 qeh 廟街", subTc: "油尖旺區", subEn: "Yau Tsim Mong", lat: 22.3049, lng: 114.1717 },
+  { tc: "油麻地", en: "Yau Ma Tei", alias: "ymt 廣華醫院 果欄", subTc: "油尖旺區", subEn: "Yau Tsim Mong", lat: 22.3130, lng: 114.1707 },
+  { tc: "旺角", en: "Mong Kok", alias: "mk 朗豪坊 波鞋街 西洋菜街", subTc: "油尖旺區", subEn: "Yau Tsim Mong", lat: 22.3193, lng: 114.1694 },
+  { tc: "朗豪坊", en: "Langham Place", alias: "mk 旺角 亞皆老街", subTc: "旺角", subEn: "Mong Kok", lat: 22.3182, lng: 114.1685 },
+  { tc: "奧海城 / 大角咀", en: "Olympian City / Tai Kok Tsui", alias: "tkt 奧運 olympic", subTc: "油尖旺區", subEn: "Yau Tsim Mong", lat: 22.3170, lng: 114.1620 },
+  { tc: "太子", en: "Prince Edward", alias: "pe 花墟 彌敦道", subTc: "油尖旺區", subEn: "Yau Tsim Mong", lat: 22.3245, lng: 114.1683 },
+  { tc: "深水埗", en: "Sham Shui Po", alias: "ssp 黃金電腦 鴨寮街 西九龍中心", subTc: "深水埗區", subEn: "Sham Shui Po", lat: 22.3307, lng: 114.1622 },
+  { tc: "長沙灣 / 荔枝角", en: "Cheung Sha Wan / Lai Chi Kok", alias: "csw lck d2 place", subTc: "深水埗區", subEn: "Sham Shui Po", lat: 22.3371, lng: 114.1483 },
+  { tc: "美孚", en: "Mei Foo", alias: "美孚新邨 瑪嘉烈醫院", subTc: "深水埗區", subEn: "Sham Shui Po", lat: 22.3379, lng: 114.1376 },
+  { tc: "又一城 / 九龍塘", en: "Festival Walk / Kowloon Tong", alias: "klt 城大 浸大", subTc: "九龍城區", subEn: "Kowloon City", lat: 22.3373, lng: 114.1746 },
+  { tc: "紅磡", en: "Hung Hom", alias: "hh 黃埔 whampoa 理大 polyu", subTc: "九龍城區", subEn: "Kowloon City", lat: 22.3046, lng: 114.1869 },
+  { tc: "土瓜灣", en: "To Kwa Wan", alias: "tkw 馬頭圍", subTc: "九龍城區", subEn: "Kowloon City", lat: 22.3175, lng: 114.1887 },
+  { tc: "九龍城", en: "Kowloon City", alias: "klc 啟德 airside 宋皇臺", subTc: "九龍城區", subEn: "Kowloon City", lat: 22.3282, lng: 114.1897 },
+  { tc: "啟德 AIRSIDE", en: "AIRSIDE Kai Tak", alias: "kaitak 啟德體育園", subTc: "九龍城區", subEn: "Kowloon City", lat: 22.3307, lng: 114.1984 },
+  { tc: "黃大仙", en: "Wong Tai Sin", alias: "wts 黃大仙祠 鑽石山 荷里活廣場", subTc: "黃大仙區", subEn: "Wong Tai Sin", lat: 22.3418, lng: 114.1938 },
+  { tc: "新蒲崗", en: "San Po Kong", alias: "spk mikiki 譽港灣", subTc: "黃大仙區", subEn: "Wong Tai Sin", lat: 22.3357, lng: 114.1981 },
+  { tc: "九龍灣", en: "Kowloon Bay", alias: "klb 德福 megabox 淘大", subTc: "觀塘區", subEn: "Kwun Tong", lat: 22.3235, lng: 114.2139 },
+  { tc: "觀塘 APM", en: "Kwun Tong / apm", alias: "kt apm 開源道 巧明街", subTc: "觀塘區", subEn: "Kwun Tong", lat: 22.3122, lng: 114.2254 },
+
+  // New Territories
+  { tc: "將軍澳", en: "Tseung Kwan O", alias: "tko 坑口 寶琳 康城 popcorn", subTc: "西貢區", subEn: "Sai Kung", lat: 22.3075, lng: 114.2598 },
+  { tc: "西貢市中心", en: "Sai Kung Town", alias: "西貢碼頭", subTc: "西貢區", subEn: "Sai Kung", lat: 22.3814, lng: 114.2735 },
+  { tc: "沙田新城市廣場", en: "New Town Plaza Sha Tin", alias: "st shatin 沙田", subTc: "沙田區", subEn: "Sha Tin", lat: 22.3816, lng: 114.1887 },
+  { tc: "大圍圍方", en: "The Wai Tai Wai", alias: "tw 大圍", subTc: "沙田區", subEn: "Sha Tin", lat: 22.3728, lng: 114.1785 },
+  { tc: "馬鞍山", en: "Ma On Shan", alias: "mos 新港城", subTc: "沙田區", subEn: "Sha Tin", lat: 22.4243, lng: 114.2323 },
+  { tc: "科學園", en: "Hong Kong Science Park", alias: "hkstp 白石角", subTc: "沙田區", subEn: "Sha Tin", lat: 22.4268, lng: 114.2102 },
+  { tc: "大埔", en: "Tai Po", alias: "tp 大埔超級城 太和", subTc: "大埔區", subEn: "Tai Po", lat: 22.4508, lng: 114.1688 },
+  { tc: "粉嶺 / 上水", en: "Fanling / Sheung Shui", alias: "ss fl 上水廣場", subTc: "北區", subEn: "North", lat: 22.5011, lng: 114.1277 },
+  { tc: "荃灣", en: "Tsuen Wan", alias: "tw 荃灣廣場 如心廣場 南豐紗廠", subTc: "荃灣區", subEn: "Tsuen Wan", lat: 22.3713, lng: 114.1141 },
+  { tc: "葵芳新都會廣場", en: "Metroplaza Kwai Fong", alias: "kf 葵涌 葵興", subTc: "葵青區", subEn: "Kwai Tsing", lat: 22.3574, lng: 114.1273 },
+  { tc: "青衣城", en: "Maritime Square Tsing Yi", alias: "ty 青衣", subTc: "葵青區", subEn: "Kwai Tsing", lat: 22.3585, lng: 114.1072 },
+  { tc: "屯門市廣場", en: "Tuen Mun Town Plaza", alias: "tm 屯門 vcity", subTc: "屯門區", subEn: "Tuen Mun", lat: 22.3929, lng: 113.9765 },
+  { tc: "元朗 YOHO", en: "Yuen Long / YOHO Mall", alias: "yl 元朗 良業街 朗屏", subTc: "元朗區", subEn: "Yuen Long", lat: 22.4445, lng: 114.0355 },
+  { tc: "天水圍", en: "Tin Shui Wai", alias: "tsw 銀座 +woo", subTc: "元朗區", subEn: "Yuen Long", lat: 22.4573, lng: 114.0036 },
+  { tc: "東涌東薈城", en: "Citygate Outlets Tung Chung", alias: "tc 東涌 機場 airport", subTc: "離島區", subEn: "Islands", lat: 22.2896, lng: 113.9409 },
+];
+
+const SIMP_TO_TRAD_MAP = {
+  湾: "灣", 铜: "銅", 锣: "鑼", 马: "馬", 观: "觀", 场: "場", 广: "廣", 医: "醫",
+  东: "東", 龙: "龍", 岛: "島", 乐: "樂", 华: "華", 宝: "寶", 丰: "豐", 汇: "匯",
+  阳: "陽", 云: "雲", 车: "車", 门: "門", 围: "圍", 区: "區", 时: "時", 丽: "麗",
+  玛: "瑪", 兰: "蘭", 桂: "桂", 环: "環", 钟: "鐘", 仔: "仔", 湾: "灣", 逻: "邏",
+  荟: "薈", 涌: "涌", 岗: "崗", 启: "啟", 德: "德", 业: "業", 街: "街", 道: "道",
+  厦: "廈", 馆: "館", 园: "園", 庙: "廟", 桥: "橋", 头: "頭", 渔: "漁", 鱼: "魚",
+};
+
+const ABBREV_MAP = {
+  rd: "road",
+  st: "street",
+  ave: "avenue",
+  av: "avenue",
+  sq: "square",
+  ctr: "centre",
+  cnt: "centre",
+  hosp: "hospital",
+  stn: "station",
+  plz: "plaza",
+  bldg: "building",
+  est: "estate",
+  gdns: "gardens",
+  gdn: "garden",
+  mkt: "market",
+  pk: "park",
+  ln: "lane",
+};
+
+export function normalizeSearchText(raw) {
+  if (!raw) return "";
+  let s = String(raw).toLowerCase().trim();
+  let mapped = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    mapped += SIMP_TO_TRAD_MAP[ch] || ch;
+  }
+  const cleaned = mapped.replace(/[-_.,/()'"·・]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  const parts = cleaned.split(" ");
+  for (let i = 0; i < parts.length; i++) {
+    if (ABBREV_MAP[parts[i]]) parts[i] = ABBREV_MAP[parts[i]];
+  }
+  return parts.join(" ");
+}
+
+function isOneEditAway(a, b) {
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > 1 || la < 3 || lb < 3) return false;
+  let i = 0;
+  let j = 0;
+  let diffs = 0;
+  while (i < la && j < lb) {
+    if (a[i] === b[j]) {
+      i++;
+      j++;
+    } else {
+      diffs++;
+      if (diffs > 1) return false;
+      if (la > lb) i++;
+      else if (lb > la) j++;
+      else {
+        i++;
+        j++;
+      }
+    }
+  }
+  return true;
+}
+
+function scoreFuzzyTarget(qNorm, qCompact, tokens, targetNorm) {
+  if (!targetNorm) return 0;
+  if (targetNorm === qNorm) return 100;
+  if (targetNorm.startsWith(qNorm)) return 90;
+  if (targetNorm.includes(qNorm)) return 78;
+
+  const tCompact = targetNorm.replace(/\s+/g, "");
+  if (qCompact.length >= 2 && tCompact.includes(qCompact)) return 74;
+
+  if (tokens.length > 1) {
+    let matched = 0;
+    for (let i = 0; i < tokens.length; i++) {
+      if (targetNorm.includes(tokens[i])) matched++;
+    }
+    if (matched === tokens.length) return 70;
+    if (matched > 0 && matched >= tokens.length - 1) return 42;
+  }
+
+  // Typo tolerance (1 edit distance) on Latin tokens >= 3 chars
+  const targetWords = targetNorm.split(" ");
+  if (tokens.length === 1 && /^[a-z0-9]{3,}$/.test(tokens[0])) {
+    for (let w = 0; w < targetWords.length; w++) {
+      if (isOneEditAway(tokens[0], targetWords[w])) return 52;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Ultra-fast (<1ms) fuzzy multi-source search across:
+ * Bay/Pole IDs, HK Landmarks/MTR/Abbreviations, 576 Carparks, Meter Streets & Districts.
+ */
+export function searchPlacesFuzzy(rawQuery, opts = {}) {
+  const { index = null, carparks = [], limit = 6 } = opts;
+  const qRaw = String(rawQuery || "").trim();
+  if (!qRaw) return [];
+
+  const qUpper = qRaw.toUpperCase();
+  const qNorm = normalizeSearchText(qRaw);
+  if (!qNorm) return [];
+  const qCompact = qNorm.replace(/\s+/g, "");
+  const tokens = qNorm.split(" ").filter(Boolean);
+
+  const candidates = [];
+
+  // 1. Exact / Prefix Bay & Pole IDs
+  if (index) {
+    const exactBay = index.byId.get(qUpper);
+    if (exactBay) {
+      candidates.push({
+        type: "bay",
+        score: 120,
+        titleTc: `錶位 ${exactBay.id} · ${exactBay.streetTc || formatTitleCase(exactBay.street)}`,
+        titleEn: `Bay ${exactBay.id} · ${formatTitleCase(exactBay.street)}`,
+        subTc: exactBay.subDistrictTc || exactBay.districtTc || "",
+        subEn: exactBay.subDistrict || exactBay.district || "",
+        lat: exactBay.lat,
+        lng: exactBay.lng,
+        bay: exactBay,
+      });
+    }
+    const poleBays = index.byPole.get(qUpper);
+    if (poleBays && poleBays.length > 0 && !exactBay) {
+      const b = poleBays[0];
+      candidates.push({
+        type: "pole",
+        score: 115,
+        titleTc: `${qUpper} 號柱 · ${b.streetTc || formatTitleCase(b.street)}`,
+        titleEn: `Pole ${qUpper} · ${formatTitleCase(b.street)}`,
+        subTc: `${poleBays.length} 個錶位`,
+        subEn: `${poleBays.length} bays`,
+        lat: b.lat,
+        lng: b.lng,
+        bay: b,
+      });
+    }
+    if (/^[0-9]{2,5}[A-Z]?$/.test(qUpper) && !exactBay && (!poleBays || poleBays.length === 0)) {
+      let prefCount = 0;
+      for (const [idKey, bay] of index.byId) {
+        if (idKey.startsWith(qUpper)) {
+          candidates.push({
+            type: "bay",
+            score: 96,
+            titleTc: `錶位 ${bay.id} · ${bay.streetTc || formatTitleCase(bay.street)}`,
+            titleEn: `Bay ${bay.id} · ${formatTitleCase(bay.street)}`,
+            subTc: bay.subDistrictTc || bay.districtTc || "",
+            subEn: bay.subDistrict || bay.district || "",
+            lat: bay.lat,
+            lng: bay.lng,
+            bay,
+          });
+          if (++prefCount >= 3) break;
+        }
+      }
+    }
+  }
+
+  // 2. Built-in HK Landmarks, MTR Stations & Abbreviations
+  for (let i = 0; i < HK_LANDMARKS.length; i++) {
+    const lm = HK_LANDMARKS[i];
+    const hay = normalizeSearchText(`${lm.tc} ${lm.en} ${lm.alias || ""} ${lm.subTc} ${lm.subEn}`);
+    const sc = scoreFuzzyTarget(qNorm, qCompact, tokens, hay);
+    if (sc >= 42) {
+      candidates.push({
+        type: "landmark",
+        score: sc + 8,
+        titleTc: lm.tc,
+        titleEn: lm.en,
+        subTc: lm.subTc,
+        subEn: lm.subEn,
+        lat: lm.lat,
+        lng: lm.lng,
+      });
+    }
+  }
+
+  // 3. TD 576 Carparks (covers major malls, towers, estates across HK)
+  for (let i = 0; i < carparks.length; i++) {
+    const cp = carparks[i];
+    if (!cp || !Number.isFinite(cp.lat)) continue;
+    const hay = normalizeSearchText(`${cp.nameTc || ""} ${cp.nameEn || ""} ${cp.addressTc || ""} ${cp.addressEn || ""} ${cp.districtTc || ""}`);
+    const sc = scoreFuzzyTarget(qNorm, qCompact, tokens, hay);
+    if (sc >= 48) {
+      candidates.push({
+        type: "carpark",
+        score: sc + 4,
+        titleTc: cp.nameTc || cp.nameEn,
+        titleEn: cp.nameEn || cp.nameTc,
+        subTc: cp.addressTc || cp.districtTc || "",
+        subEn: cp.addressEn || cp.districtEn || "",
+        lat: cp.lat,
+        lng: cp.lng,
+        carpark: cp,
+      });
+    }
+  }
+
+  // 4. Meter Streets & Sub-districts
+  if (index) {
+    for (const [, entry] of index.streetBuckets) {
+      const hay = normalizeSearchText(`${entry.streetTc || ""} ${entry.street || ""}`);
+      const sc = scoreFuzzyTarget(qNorm, qCompact, tokens, hay);
+      if (sc >= 48) {
+        candidates.push({
+          type: "street",
+          score: sc + 2,
+          titleTc: entry.streetTc || formatTitleCase(entry.street),
+          titleEn: formatTitleCase(entry.street),
+          subTc: entry.bay.subDistrictTc || entry.bay.districtTc || "",
+          subEn: entry.bay.subDistrict || entry.bay.district || "",
+          lat: entry.bay.lat,
+          lng: entry.bay.lng,
+          bay: entry.bay,
+        });
+      }
+    }
+    for (const [, entry] of index.areaBuckets) {
+      const hay = normalizeSearchText(`${entry.areaTc || ""} ${entry.area || ""} ${entry.districtTc || ""}`);
+      const sc = scoreFuzzyTarget(qNorm, qCompact, tokens, hay);
+      if (sc >= 50) {
+        candidates.push({
+          type: "area",
+          score: sc,
+          titleTc: entry.areaTc || formatTitleCase(entry.area),
+          titleEn: formatTitleCase(entry.area),
+          subTc: entry.districtTc || "",
+          subEn: entry.bay.district || "",
+          lat: entry.bay.lat,
+          lng: entry.bay.lng,
+          bay: entry.bay,
+        });
+      }
+    }
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+
+  // Deduplicate similar titles
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < candidates.length && out.length < limit; i++) {
+    const c = candidates[i];
+    const key = `${c.type}:${normalizeSearchText(c.titleTc)}:${c.lat.toFixed(3)},${c.lng.toFixed(3)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(c);
+  }
+  return out;
+}
 
 /* ============================================================================
    7. MULTI-ZOOM AGGREGATION (STREET LEVEL Z15-16 & DISTRICT LEVEL Z12-14)
